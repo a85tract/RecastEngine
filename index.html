@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SciRecast</title>
+<meta name="description" content="Recasting scientific software: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Serif:wght@600;700&display=swap">
+<link rel="stylesheet" href="assets/css/home.css">
+</head>
+<body>
+
+<header class="topnav">
+  <div class="wrap">
+    <a class="brand" href="index.html">SciRecast</a>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="roadmap" aria-label="Roadmap">
+    <div class="roadmap-inner">
+      <div class="roadmap-title">Roadmap</div>
+      <ol>
+        <li><a href="#overview">Overview</a></li>
+        <li><a href="#engine">RecastEngine</a></li>
+        <li><a href="#cesm">CESM Case</a></li>
+        <li><a href="#e3sm">E3SM Case</a></li>
+        <li><a href="#contribute">How to Contribute</a></li>
+      </ol>
+    </div>
+  </nav>
+  <div class="content">
+<header class="hero" id="overview">
+  <h1>Recasting scientific software</h1>
+  <p class="lede">An open-source, agentic ecosystem: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
+  <nav class="links">
+    <a class="primary" href="https://github.com/a85tract/RecastEngine">RecastEngine on GitHub</a>
+    <a href="getting-started.html">Getting started</a>
+    <a href="https://github.com/a85tract/RecastEngine/tree/gh-pages">Site source</a>
+  </nav>
+  <figure class="fig">
+    <div class="frame">
+<svg class="arch" viewBox="-2 -2 1134 434" width="1134" height="434" font-family="IBM Plex Sans, system-ui, sans-serif" role="img" aria-labelledby="arch-t">
+<title id="arch-t">SciRecast: three products from Earth science plugins on RecastEngine, which is built on foundation models and runs on HPC systems</title>
+<rect x="0" y="0" width="940" height="320" rx="16" fill="none" stroke="var(--ink-3)" stroke-width="1.4"/>
+<text x="25" y="36" font-size="22" font-weight="700" fill="var(--ink)">SciRecast</text>
+<text x="25" y="86" font-size="18" fill="var(--ink-2)"><tspan x="25" dy="0">Products</tspan></text>
+<rect x="185" y="55" width="230" height="50" rx="6" fill="var(--code-bg)"/>
+<text x="300" y="87" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">NeoCESM3</text>
+<path d="M300 109 l10 10 h-5 v10 h-10 v-10 h-5z" fill="var(--accent)"/>
+<rect x="435" y="55" width="230" height="50" rx="6" fill="var(--code-bg)"/>
+<text x="550" y="87" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">freeCAM</text>
+<path d="M550 109 l10 10 h-5 v10 h-10 v-10 h-5z" fill="var(--accent)"/>
+<rect x="685" y="55" width="230" height="50" rx="6" fill="var(--code-bg)"/>
+<text x="800" y="87" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">Differentiable ELM</text>
+<path d="M800 109 l10 10 h-5 v10 h-10 v-10 h-5z" fill="var(--accent)"/>
+<text x="25" y="151" font-size="18" fill="var(--ink-2)"><tspan x="25" dy="0">Earth Science</tspan><tspan x="25" dy="23">plugins</tspan></text>
+<rect x="185" y="133" width="480" height="48" rx="6" fill="var(--code-bg)"/>
+<text x="425" y="164" font-family="IBM Plex Mono, ui-monospace, Menlo, monospace" font-size="21" font-weight="600" fill="var(--accent)" text-anchor="middle">recast-cesm</text>
+<rect x="685" y="133" width="230" height="48" rx="6" fill="var(--code-bg)"/>
+<text x="800" y="164" font-family="IBM Plex Mono, ui-monospace, Menlo, monospace" font-size="21" font-weight="600" fill="var(--accent)" text-anchor="middle">recast-elm</text>
+<text x="25" y="242" font-size="21" font-weight="700" fill="var(--accent)">RecastEngine</text>
+<text x="25" y="266" font-size="18" fill="var(--ink-2)">agentic system</text>
+<rect x="185" y="197" width="730" height="100" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"/>
+<rect x="200.0" y="212" width="223.3" height="70" rx="6" fill="var(--panel)"/>
+<text x="311.7" y="253" font-size="19" fill="var(--ink)" text-anchor="middle">Programming Language</text>
+<rect x="438.3" y="212" width="223.3" height="70" rx="6" fill="var(--panel)"/>
+<text x="550.0" y="253" font-size="19" fill="var(--ink)" text-anchor="middle">Software Engineering</text>
+<rect x="676.7" y="212" width="223.3" height="70" rx="6" fill="var(--panel)"/>
+<text x="788.3" y="253" font-size="19" fill="var(--ink)" text-anchor="middle">Computer System</text>
+<rect x="960" y="0" width="170" height="320" rx="12" fill="var(--code-bg)"/>
+<text x="1045" y="150" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">HPC Systems</text>
+<text x="1045" y="176" font-size="18" fill="var(--ink-2)" text-anchor="middle"><tspan x="1045">CPU and GPU</tspan><tspan x="1045" dy="23">clusters</tspan></text>
+<text x="25" y="389" font-size="18" fill="var(--ink-2)">Built on</text>
+<rect x="185" y="335" width="730" height="95" rx="8" fill="var(--code-bg)"/>
+<text x="550" y="360" font-size="19" fill="var(--ink)" text-anchor="middle">Foundation Models</text>
+<image href="assets/img/logos/claude.png" x="222.2" y="379" width="36" height="36"/>
+<text x="268.2" y="403" font-size="18" fill="var(--ink)">Claude</text>
+<image class="logo-light" href="assets/img/logos/openai-ink.png" x="367.3" y="379" width="36" height="36"/>
+<image class="logo-dark" href="assets/img/logos/openai.png" x="367.3" y="379" width="36" height="36"/>
+<text x="413.3" y="403" font-size="18" fill="var(--ink)">GPT</text>
+<image class="logo-light" href="assets/img/logos/kimi-ink.png" x="492.5" y="379" width="36" height="36"/>
+<image class="logo-dark" href="assets/img/logos/kimi.png" x="492.5" y="379" width="36" height="36"/>
+<text x="538.5" y="403" font-size="18" fill="var(--ink)">Kimi</text>
+<image href="assets/img/logos/deepseek.png" x="615.7" y="379" width="36" height="36"/>
+<text x="661.7" y="403" font-size="18" fill="var(--ink)">DeepSeek</text>
+<image href="assets/img/logos/glm.png" x="787.8" y="379" width="36" height="36"/>
+<text x="833.8" y="403" font-size="18" fill="var(--ink)">GLM</text>
+</svg>
+    </div>
+    <figcaption class="caption"><b>Figure 1.</b> RecastEngine, an agentic system built on foundation models, carries the programming-language, software-engineering and computer-system expertise. Earth science knowledge plugs in as extensions: <code>recast-cesm</code> produced NeoCESM3 and freeCAM, <code>recast-elm</code> a differentiable ELM. What it produces runs on HPC systems.</figcaption>
+  </figure>
+</header>
+
+<main>
+  <section id="engine">
+    <div class="section-head">
+      <h2>RecastEngine</h2>
+      <p>
+        <a href="https://github.com/a85tract/RecastEngine">The engine</a>
+        is the reusable part of SciRecast. It reads the source, writes the modern version, compiles the untouched original
+        as the reference, and refuses to call the result correct unless a
+        gate says so. It knows nothing about any particular model: domain
+        knowledge attaches through plugins, and the engine passing its
+        tests with every domain package uninstalled is a standing check.
+      </p>
+    </div>
+    <div class="cards">
+      <a class="card" href="getting-started.html"><b>New here? Getting started</b><span>From an empty machine to a verified translation of your own module in about twenty minutes.</span></a>
+    </div>
+  </section>
+
+  <section id="cesm">
+    <div class="section-head">
+      <h2>CESM Case</h2>
+      <p>
+        The first model the engine is used on: the Community Earth System
+        Model. Five products so far, each in its own repository.
+      </p>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <b><a href="https://github.com/a85tract/PyCAM5">PyCAM5</a></b>
+        <span>CAM5 physics moved into Python routine by routine, each routine
+        selectable at runtime and held bit-for-bit against the native
+        Fortran in production-length runs on Derecho. Routine-by-routine
+        progress: <a href="https://a85tract.github.io/PyCAM5/status/">status dashboard</a>.</span>
+      </div>
+      <a class="card" href="https://github.com/a85tract/freeCAM">
+        <b>freeCAM</b>
+        <span>The CAM atmosphere of iCESM1.3.1 under a Python control layer.
+        Python owns the workflow, clock and coupling; the original Fortran
+        stays the numerical source of truth; physical processes can be
+        reordered, enabled or disabled while the model runs.</span>
+      </a>
+      <a class="card" href="https://github.com/a85tract/Val-Track">
+        <b>Val-Track</b>
+        <span>The gate every product passes before a push: correctness against
+        the original model, and cyber checks (secret scan, SBOM and CVE,
+        AI code audit, sanitizer builds).</span>
+      </a>
+      <div class="card">
+        <b>Sec-Track <span class="muted">(restricted)</span></b>
+        <span>The record of vulnerabilities found in CESM along the way, with
+        the patches that close them.</span>
+      </div>
+      <div class="card">
+        <b><a href="https://github.com/a85tract/clm-ml-jax-reproduction">clm-ml-jax-reproduction</a></b>
+        <span>The multilayer canopy of the Community Land Model (CLM-ml v2, 76
+        Fortran modules) taken to NumPy and JAX under the engine and a
+        small domain extension, reproducing
+        <a href="https://arxiv.org/abs/2606.07681">arXiv:2606.07681</a>
+        with a different instrument than the authors' own translation.</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="e3sm">
+    <div class="section-head">
+      <h2>E3SM Case</h2>
+      <p>
+        The Energy Exascale Earth System Model, starting with its land
+        model, ELM. Here the engine's translation is used for what a
+        Fortran model cannot do on its own: a derivative through time.
+      </p>
+    </div>
+    <div class="cards">
+      <a class="card" href="elm-blodgett.html">
+        <b>ELM at Blodgett</b>
+        <span>A month of ELM, translated to JAX by the engine, chained through
+        July 2004 at the Blodgett Forest flux tower and differentiated
+        backwards through all 1,488 half-hourly steps. The derivative was
+        fitted to the tower's GPP; the untouched Fortran model, rerun with
+        the fitted parameters, agreed with the prediction to 0.3&nbsp;%.</span>
+      </a>
+    </div>
+  </section>
+
+  <section id="contribute">
+    <div class="section-head">
+      <h2>How to Contribute</h2>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>What you have</th><th>Where it goes</th></tr></thead>
+        <tbody>
+          <tr><td>A translation that is wrong, or a rule that should exist</td><td><a href="https://github.com/a85tract/RecastEngine/issues">RecastEngine issues</a>, with the console output of the run</td></tr>
+          <tr><td>A bug or an idea in a component</td><td>that component's own repository: <a href="https://github.com/a85tract/PyCAM5">PyCAM5</a>, <a href="https://github.com/a85tract/freeCAM">freeCAM</a>, <a href="https://github.com/a85tract/Val-Track">Val-Track</a></td></tr>
+          <tr><td>A security vulnerability</td><td><a href="https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability">private GitHub security advisory</a>, <strong>never a public issue</strong></td></tr>
+          <tr><td>Collaboration or licensing</td><td>Yueqi Chen, <a href="mailto:yueqi.chen@colorado.edu">yueqi.chen@colorado.edu</a></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+  </div>
+</div>
+
+<footer>
+  <div class="wrap">
+    <p>Recasting scientific software: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
+    <p><a href="https://github.com/a85tract/RecastEngine">RecastEngine</a> · <a href="https://github.com/a85tract/RecastEngine/tree/gh-pages">Site source</a> · Apache License 2.0</p>
+  </div>
+</footer>
+<script>
+// The roadmap marks the section being read: the last one whose top has scrolled past a third of the window.
+(() => {
+  const links = [...document.querySelectorAll('.roadmap a')];
+  const targets = links.map((a) => document.querySelector(a.getAttribute('href')));
+  const mark = () => {
+    const line = window.innerHeight / 3;
+    let at = 0;
+    targets.forEach((t, k) => { if (t && t.getBoundingClientRect().top <= line) at = k; });
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) at = targets.length - 1;
+    links.forEach((a, k) => (k === at ? a.setAttribute('aria-current', 'location') : a.removeAttribute('aria-current')));
+  };
+  window.addEventListener('scroll', mark, { passive: true });
+  window.addEventListener('resize', mark);
+  mark();
+})();
+</script>
+</body>
+</html>
