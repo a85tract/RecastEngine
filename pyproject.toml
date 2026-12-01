@@ -44,7 +44,7 @@ recast = "recast.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/a85tract/RecastEngine"
-Ecosystem = "https://github.com/a85tract/SciRecast"
+Ecosystem = "https://a85tract.github.io/RecastEngine/"
 
 # --- Plugin registration -----------------------------------------------------
 # Out-of-tree plugins -- a domain extension, a site executor -- declare the
