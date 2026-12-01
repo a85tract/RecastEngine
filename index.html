@@ -122,16 +122,16 @@
     <div class="case-head" id="cesm">
       <h3>CESM</h3>
       <p>The first model the engine is used on: the Community Earth System
-        Model. Five products so far.</p>
+        Model. Six products so far.</p>
     </div>
     <div class="cards">
-      <div class="card">
-        <b><a href="https://github.com/a85tract/PyCAM5">PyCAM5</a></b>
-        <span>CAM5 physics moved into Python routine by routine, each routine
-        selectable at runtime and held bit-for-bit against the native
-        Fortran in production-length runs on Derecho. Routine-by-routine
-        progress: <a href="https://a85tract.github.io/PyCAM5/status/">status dashboard</a>.</span>
-      </div>
+      <a class="card" href="https://i.secondst.org/NeoCESM3-site/">
+        <b>NeoCESM3</b>
+        <span>CESM3 rebuilt around the GPU in Python and JAX: CAM7 on the
+        spectral-element core, coupled to CTSM, CICE6, a data ocean and MOSART
+        through CMEPS. The dynamical core and ten physics schemes run on the
+        GPU.</span>
+      </a>
       <a class="card" href="https://github.com/a85tract/freeCAM">
         <b>freeCAM</b>
         <span>The CAM atmosphere of iCESM1.3.1 under a Python control layer.
@@ -139,6 +139,13 @@
         stays the numerical source of truth; physical processes can be
         reordered, enabled or disabled while the model runs.</span>
       </a>
+      <div class="card">
+        <b><a href="https://github.com/a85tract/PyCAM5">PyCAM5</a></b>
+        <span>CAM5 physics moved into Python routine by routine, each routine
+        selectable at runtime and held bit-for-bit against the native
+        Fortran in production-length runs on Derecho. Routine-by-routine
+        progress: <a href="https://a85tract.github.io/PyCAM5/status/">status dashboard</a>.</span>
+      </div>
       <a class="card" href="https://github.com/a85tract/Val-Track">
         <b>Val-Track</b>
         <span>The gate every product passes before a push: correctness against
