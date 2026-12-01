@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SciRecast</title>
-<meta name="description" content="Recasting scientific software: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.">
+<meta name="description" content="Recasting scientific software. LLM agents discover, grow, correct and backstop deterministic rules for software modernization.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Serif:wght@600;700&display=swap">
@@ -33,11 +33,11 @@
   <div class="content">
 <header class="hero" id="overview">
   <h1>Recasting scientific software</h1>
-  <p class="lede">An open-source, agentic ecosystem: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
+  <p class="lede">An open-source, agentic ecosystem in which LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
   <figure class="fig">
     <div class="frame">
 <svg class="arch" viewBox="-2 -2 1134 434" width="1134" height="434" font-family="IBM Plex Sans, system-ui, sans-serif" role="img" aria-labelledby="arch-t">
-<title id="arch-t">SciRecast: three products from Earth science plugins on RecastEngine, which is built on foundation models and runs on HPC systems</title>
+<title id="arch-t">SciRecast, three products from Earth science plugins on RecastEngine, which is built on foundation models and runs on HPC systems</title>
 <rect x="0" y="0" width="940" height="320" rx="16" fill="none" stroke="var(--ink-3)" stroke-width="1.4"/>
 <text x="25" y="36" font-size="22" font-weight="700" fill="var(--ink)">SciRecast</text>
 <text x="25" y="86" font-size="18" fill="var(--ink-2)"><tspan x="25" dy="0">Products</tspan></text>
@@ -86,7 +86,7 @@
 <text x="833.8" y="403" font-size="18" fill="var(--ink)">GLM</text>
 </svg>
     </div>
-    <figcaption class="caption"><b>Figure 1.</b> RecastEngine, an agentic system built on foundation models, carries the programming-language, software-engineering and computer-system expertise. Earth science knowledge plugs in as extensions: <code>recast-cesm</code> produced NeoCESM3 and freeCAM, <code>recast-elm</code> DiffELM, a differentiable ELM. What it produces runs on HPC systems.</figcaption>
+    <figcaption class="caption"><b>Figure 1.</b> RecastEngine, an agentic system built on foundation models, carries the programming-language, software-engineering and computer-system expertise. Earth science knowledge plugs in as extensions. <code>recast-cesm</code> produced NeoCESM3 and freeCAM, and <code>recast-elm</code> produced DiffELM, a differentiable ELM. What it produces runs on HPC systems.</figcaption>
   </figure>
 </header>
 
@@ -99,7 +99,7 @@
         The engine
         is the reusable part of SciRecast. It reads the source, writes the modern version, compiles the untouched original
         as the reference, and refuses to call the result correct unless a
-        gate says so. It knows nothing about any particular model: domain
+        gate says so. It knows nothing about any particular model. Domain
         knowledge attaches through plugins, and the engine passing its
         tests with every domain package uninstalled is a standing check.
       </p>
@@ -118,65 +118,45 @@
     </div>
     <div class="case-head" id="cesm">
       <h3>CESM</h3>
-      <p>The first model the engine is used on: the Community Earth System
-        Model. Six products so far.</p>
+      <p>The Community Earth System Model was the first model the engine was
+        used on, with six products so far.</p>
     </div>
     <div class="cards">
       <a class="card" href="https://i.secondst.org/NeoCESM3-site/">
         <b>NeoCESM3</b>
-        <span>CESM3 rebuilt around the GPU in Python and JAX: CAM7 on the
-        spectral-element core, coupled to CTSM, CICE6, a data ocean and MOSART
-        through CMEPS. The dynamical core and ten physics schemes run on the
-        GPU.</span>
+        <span>CESM3 rebuilt around the GPU in Python and JAX, with the dynamical core and ten physics schemes running on the GPU.</span>
       </a>
       <a class="card" href="https://a85tract.github.io/freeCAM/docs/">
         <b>freeCAM</b>
-        <span>The CAM atmosphere of iCESM1.3.1 under a Python control layer.
-        Python owns the workflow, clock and coupling; the original Fortran
-        stays the numerical source of truth; physical processes can be
-        reordered, enabled or disabled while the model runs.</span>
+        <span>The CAM atmosphere of iCESM1.3.1 run step by step from Python, with the original Fortran computing every number.</span>
       </a>
       <a class="card" href="https://a85tract.github.io/PyCAM5/status/">
         <b>PyCAM5</b>
-        <span>CAM5 physics moved into Python routine by routine, each routine
-        selectable at runtime and held bit-for-bit against the native
-        Fortran in production-length runs on Derecho. Routine-by-routine
-        progress is on its status dashboard.</span>
+        <span>CAM5 physics moved into Python routine by routine and held bit-for-bit against the native Fortran on Derecho.</span>
       </a>
       <a class="card" href="https://github.com/a85tract/Val-Track">
         <b>Val-Track</b>
-        <span>The gate every product passes before a push: correctness against
-        the original model, and cyber checks (secret scan, SBOM and CVE,
-        AI code audit, sanitizer builds).</span>
+        <span>The gate every product passes before a push, checking correctness against the original model and running cyber checks.</span>
       </a>
       <div class="card">
         <b>Sec-Track <span class="muted">(restricted)</span></b>
-        <span>The record of vulnerabilities found in CESM along the way, with
-        the patches that close them.</span>
+        <span>The record of vulnerabilities found in CESM along the way, with the patches that close them.</span>
       </div>
       <div class="card">
         <b><a href="https://github.com/a85tract/clm-ml-jax-reproduction">clm-ml-jax-reproduction</a></b>
-        <span>The multilayer canopy of the Community Land Model (CLM-ml v2, 76
-        Fortran modules) taken to NumPy and JAX under the engine and a
-        small domain extension, reproducing
-        <a href="https://arxiv.org/abs/2606.07681">arXiv:2606.07681</a>
-        with a different instrument than the authors' own translation.</span>
+        <span>The multilayer canopy of the Community Land Model taken to NumPy and JAX under the engine, reproducing <a href="https://arxiv.org/abs/2606.07681">the JAX translation of Lahlou et al. (2026)</a>.</span>
       </div>
     </div>
     <div class="case-head" id="e3sm">
       <h3>E3SM</h3>
       <p>The Energy Exascale Earth System Model, starting with its land
         model, ELM. Here the engine's translation is used for what a
-        Fortran model cannot do on its own: a derivative through time.</p>
+        Fortran model cannot do on its own, a derivative through time.</p>
     </div>
     <div class="cards">
       <a class="card" href="https://a85tract.github.io/DiffELM/">
         <b>DiffELM</b>
-        <span>A month of ELM, translated to JAX by the engine, chained through
-        July 2004 at the Blodgett Forest flux tower and differentiated
-        backwards through all 1,488 half-hourly steps. The derivative was
-        fitted to the tower's GPP; the untouched Fortran model, rerun with
-        the fitted parameters, agreed with the prediction to 0.3&nbsp;%.</span>
+        <span>ELM translated to JAX and differentiated through a month at the Blodgett Forest flux tower, with the Fortran rerun agreeing with the fitted prediction to 0.3&nbsp;%.</span>
       </a>
     </div>
   </section>
@@ -203,7 +183,7 @@
 
 <footer>
   <div class="wrap">
-    <p>Recasting scientific software: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
+    <p>Recasting scientific software. LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
     <p><a href="https://github.com/a85tract/RecastEngine">RecastEngine</a> · <a href="https://github.com/a85tract/RecastEngine/tree/gh-pages">Site source</a> · Apache License 2.0</p>
   </div>
 </footer>
