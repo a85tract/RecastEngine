@@ -41,29 +41,22 @@
 <rect x="0" y="0" width="940" height="320" rx="16" fill="none" stroke="var(--ink-3)" stroke-width="1.4"/>
 <text x="25" y="36" font-size="22" font-weight="700" fill="var(--ink)">SciRecast</text>
 <text x="25" y="86" font-size="18" fill="var(--ink-2)"><tspan x="25" dy="0">Products</tspan></text>
-<a href="https://i.secondst.org/NeoCESM3-site/" aria-label="NeoCESM3">
 <rect x="185" y="55" width="200" height="50" rx="6" fill="var(--code-bg)"/>
-<text x="285" y="87" font-size="21" font-weight="700" fill="var(--accent)" text-anchor="middle">NeoCESM3</text>
-</a>
+<text x="285" y="87" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">NeoCESM3</text>
 <path d="M285 109 l10 10 h-5 v10 h-10 v-10 h-5z" fill="var(--accent)"/>
 <rect x="395" y="55" width="60" height="50" rx="6" fill="var(--code-bg)"/>
 <text x="425" y="85" font-size="21" font-weight="700" fill="var(--ink-3)" text-anchor="middle" aria-label="and more">…</text>
-<a href="https://a85tract.github.io/freeCAM/" aria-label="freeCAM">
 <rect x="465" y="55" width="200" height="50" rx="6" fill="var(--code-bg)"/>
-<text x="565" y="87" font-size="21" font-weight="700" fill="var(--accent)" text-anchor="middle">freeCAM</text>
-</a>
+<text x="565" y="87" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">freeCAM</text>
 <path d="M565 109 l10 10 h-5 v10 h-10 v-10 h-5z" fill="var(--accent)"/>
-<a href="https://a85tract.github.io/DiffELM/" aria-label="DiffELM">
 <rect x="685" y="55" width="230" height="50" rx="6" fill="var(--code-bg)"/>
-<text x="800" y="87" font-size="21" font-weight="700" fill="var(--accent)" text-anchor="middle">DiffELM</text>
-</a>
+<text x="800" y="87" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">DiffELM</text>
 <path d="M800 109 l10 10 h-5 v10 h-10 v-10 h-5z" fill="var(--accent)"/>
 <text x="25" y="151" font-size="18" fill="var(--ink-2)"><tspan x="25" dy="0">Earth Science</tspan><tspan x="25" dy="23">plugins</tspan></text>
 <rect x="185" y="133" width="480" height="48" rx="6" fill="var(--code-bg)"/>
 <text x="425" y="164" font-family="IBM Plex Mono, ui-monospace, Menlo, monospace" font-size="21" font-weight="600" fill="var(--accent)" text-anchor="middle">recast-cesm</text>
 <rect x="685" y="133" width="230" height="48" rx="6" fill="var(--code-bg)"/>
 <text x="800" y="164" font-family="IBM Plex Mono, ui-monospace, Menlo, monospace" font-size="21" font-weight="600" fill="var(--accent)" text-anchor="middle">recast-elm</text>
-<a href="getting-started.html" aria-label="RecastEngine: getting started">
 <text x="25" y="242" font-size="21" font-weight="700" fill="var(--accent)">RecastEngine</text>
 <text x="25" y="266" font-size="18" fill="var(--ink-2)">agentic system</text>
 <rect x="185" y="197" width="730" height="100" rx="8" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.6"/>
@@ -73,7 +66,6 @@
 <text x="550.0" y="253" font-size="19" fill="var(--ink)" text-anchor="middle">Software Engineering</text>
 <rect x="676.7" y="212" width="223.3" height="70" rx="6" fill="var(--panel)"/>
 <text x="788.3" y="253" font-size="19" fill="var(--ink)" text-anchor="middle">Computer System</text>
-</a>
 <rect x="960" y="0" width="170" height="320" rx="12" fill="var(--code-bg)"/>
 <text x="1045" y="150" font-size="21" font-weight="700" fill="var(--ink)" text-anchor="middle">HPC Systems</text>
 <text x="1045" y="176" font-size="18" fill="var(--ink-2)" text-anchor="middle"><tspan x="1045">CPU and GPU</tspan><tspan x="1045" dy="23">clusters</tspan></text>
@@ -94,7 +86,7 @@
 <text x="833.8" y="403" font-size="18" fill="var(--ink)">GLM</text>
 </svg>
     </div>
-    <figcaption class="caption"><b>Figure 1.</b> RecastEngine, an agentic system built on foundation models, carries the programming-language, software-engineering and computer-system expertise. Earth science knowledge plugs in as extensions: <code>recast-cesm</code> produced NeoCESM3 and freeCAM, <code>recast-elm</code> DiffELM, a differentiable ELM. What it produces runs on HPC systems. The three products link to their sites, RecastEngine to getting started.</figcaption>
+    <figcaption class="caption"><b>Figure 1.</b> RecastEngine, an agentic system built on foundation models, carries the programming-language, software-engineering and computer-system expertise. Earth science knowledge plugs in as extensions: <code>recast-cesm</code> produced NeoCESM3 and freeCAM, <code>recast-elm</code> DiffELM, a differentiable ELM. What it produces runs on HPC systems.</figcaption>
   </figure>
 </header>
 
@@ -102,14 +94,17 @@
   <section id="engine">
     <div class="section-head">
       <h2>RecastEngine</h2>
+      <div class="with-action">
       <p>
-        <a href="https://github.com/a85tract/RecastEngine">The engine</a>
+        The engine
         is the reusable part of SciRecast. It reads the source, writes the modern version, compiles the untouched original
         as the reference, and refuses to call the result correct unless a
         gate says so. It knows nothing about any particular model: domain
         knowledge attaches through plugins, and the engine passing its
         tests with every domain package uninstalled is a standing check.
       </p>
+      <a class="button" href="https://github.com/a85tract/RecastEngine">Source on GitHub</a>
+      </div>
     </div>
     <div class="cards">
       <a class="card" href="getting-started.html"><b>New here? Getting started</b><span>From an empty machine to a verified translation of your own module in about twenty minutes.</span></a>
