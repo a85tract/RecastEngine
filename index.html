@@ -204,22 +204,6 @@
     <p><a href="https://github.com/a85tract/RecastEngine">RecastEngine</a> · <a href="https://github.com/a85tract/RecastEngine/tree/gh-pages">Site source</a> · Apache License 2.0</p>
   </div>
 </footer>
-<script>
-// The roadmap marks the section being read: the last one whose top has scrolled past a third of the window.
-(() => {
-  const links = [...document.querySelectorAll('.roadmap a')];
-  const targets = links.map((a) => document.querySelector(a.getAttribute('href')));
-  const mark = () => {
-    const line = window.innerHeight / 3;
-    let at = 0;
-    targets.forEach((t, k) => { if (t && t.getBoundingClientRect().top <= line) at = k; });
-    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) at = targets.length - 1;
-    links.forEach((a, k) => (k === at ? a.setAttribute('aria-current', 'location') : a.removeAttribute('aria-current')));
-  };
-  window.addEventListener('scroll', mark, { passive: true });
-  window.addEventListener('resize', mark);
-  mark();
-})();
-</script>
+<script src="assets/js/roadmap.js"></script>
 </body>
 </html>

@@ -6,49 +6,53 @@
 <title>Getting started · RecastEngine</title>
 <meta name="description" content="From an empty machine to a translated, verified Fortran module of your own, with what every command prints.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&family=Source+Serif+4:ital,opsz,wght@1,8..60,400;1,8..60,600&family=Source+Code+Pro:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="assets/css/site.css">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=IBM+Plex+Serif:wght@600;700&display=swap">
+<link rel="stylesheet" href="assets/css/home.css">
 </head>
 <body>
-<div class="shell">
-<nav class="rail" aria-label="Plates">
-  <a class="rail-title" href="index.html">SciRecast</a>
-  <div class="rail-group">This page</div>
-  <ol class="rail-list">
-    <li><a href="#s1">What you need on your machine</a></li>
-    <li><a href="#s2">Install the engine</a></li>
-    <li><a href="#s3">Run the shipped example</a></li>
-    <li><a href="#s4">Translate your own Fortran</a></li>
-    <li><a href="#s5">When it is not all green</a></li>
-    <li><a href="#s6">Common problems</a></li>
-    <li><a href="#s7">Where to go next</a></li>
-  </ol>
-  <div class="rail-group">Elsewhere</div>
-  <ol class="rail-list plain">
-    <li><a href="index.html">SciRecast</a></li>
-  </ol>
-</nav>
-<div class="wrap">
-  <header class="top" id="top" tabindex="-1">
-    <div class="mast">
-      <h1>Your first translation<span class="en">RecastEngine · Getting started</span></h1>
-      <div class="ref">an empty machine → a verified module<br>bit for bit against the original<br>about twenty minutes</div>
+
+<header class="topnav">
+  <div class="wrap">
+    <a class="brand" href="index.html">SciRecast</a>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="roadmap" aria-label="Roadmap">
+    <div class="roadmap-inner">
+      <div class="roadmap-title">Roadmap</div>
+      <ol>
+        <li><a href="#overview">Your first translation</a></li>
+        <li><a href="#s1">What you need on your machine</a></li>
+        <li><a href="#s2">Install the engine</a></li>
+        <li><a href="#s3">Run the shipped example</a></li>
+        <li><a href="#s4">Translate your own Fortran</a></li>
+        <li><a href="#s5">When it is not all green</a></li>
+        <li><a href="#s6">Common problems</a></li>
+        <li><a href="#s7">Where to go next</a></li>
+      </ol>
     </div>
-    <p class="lede">
+  </nav>
+  <div class="content">
+<header class="hero" id="overview">
+  <h1>Your first translation</h1>
+  <p class="lede">
       For a scientist who has a Fortran file and wants it in Python, and who
       does not spend much time with developer tools. From an empty machine to
       a translated, verified module of your own, with what every command
       prints so you can tell whether you are on track. About twenty minutes.
     </p>
-    <div class="promise">
-      <span>The engine translates your Fortran to Python, then compiles your <span class="mono">original</span> Fortran, runs both on the same random inputs, and refuses to call the translation correct unless every output agrees bit for bit.</span>
-    </div>
-  </header>
+  <p class="callout">The engine translates your Fortran to Python, then compiles your <span class="mono">original</span> Fortran, runs both on the same random inputs, and refuses to call the translation correct unless every output agrees bit for bit.</p>
+</header>
+
+<main>
 
 
 
-    <section class="step" tabindex="-1" id="s1">
-      <h2><span class="pn">1</span>What you need on your machine</h2>
+
+    <section id="s1">
+      <div class="section-head"><h2><span class="pn">1</span>What you need on your machine</h2></div>
 
       <div class="prose">
 <p>Four things. Check each with the command on the right; if it prints a
@@ -104,8 +108,8 @@ Ubuntu lines above.</p>
       </div>
     </section>
 
-    <section class="step" tabindex="-1" id="s2">
-      <h2><span class="pn">2</span>Install the engine</h2>
+    <section id="s2">
+      <div class="section-head"><h2><span class="pn">2</span>Install the engine</h2></div>
 
       <div class="prose">
 <p>Copy these lines one at a time. Each one is explained below.</p>
@@ -144,8 +148,8 @@ the command runs and reports plugins. If it does, you are installed.</p>
       </div>
     </section>
 
-    <section class="step" tabindex="-1" id="s3">
-      <h2><span class="pn">3</span>Run the shipped example</h2>
+    <section id="s3">
+      <div class="section-head"><h2><span class="pn">3</span>Run the shipped example</h2></div>
 
       <div class="prose">
 <p>The engine ships a tiny Fortran module, <code>corpus/toy_physics/toy_physics.f90</code>,
@@ -266,8 +270,8 @@ only on NumPy.</p>
       </div>
     </section>
 
-    <section class="step" tabindex="-1" id="s4">
-      <h2><span class="pn">4</span>Translate your own Fortran</h2>
+    <section id="s4">
+      <div class="section-head"><h2><span class="pn">4</span>Translate your own Fortran</h2></div>
 
       <div class="prose">
 <p>The engine reads one Fortran <strong>module</strong> per file, and treats each module as
@@ -366,8 +370,8 @@ elements each. The <code>corpus/toy_physics/recast.json</code> you passed in sec
       </div>
     </section>
 
-    <section class="step" tabindex="-1" id="s5">
-      <h2><span class="pn">5</span>When it is not all green</h2>
+    <section id="s5">
+      <div class="section-head"><h2><span class="pn">5</span>When it is not all green</h2></div>
 
       <div class="prose">
 <p>Three things you will run into. Each one is the engine being honest rather
@@ -482,8 +486,8 @@ checked anything, and the run lists which stage could not run.</p>
       </div>
     </section>
 
-    <section class="step" tabindex="-1" id="s6">
-      <h2><span class="pn">6</span>Common problems</h2>
+    <section id="s6">
+      <div class="section-head"><h2><span class="pn">6</span>Common problems</h2></div>
 
       <div class="prose">
 <p><strong><code>recast: command not found</code>.</strong> The environment is not active in this
@@ -547,8 +551,8 @@ real model tree, with constants modules and framework calls, read
       </div>
     </section>
 
-    <section class="step" tabindex="-1" id="s7">
-      <h2><span class="pn">7</span>Where to go next</h2>
+    <section id="s7">
+      <div class="section-head"><h2><span class="pn">7</span>Where to go next</h2></div>
 
       <div class="prose">
 <div class="table-wrap"><table>
@@ -574,15 +578,16 @@ real model tree, with constants modules and framework calls, read
 </table></div>
       </div>
     </section>
-
-
-  <footer class="foot">
-  <p>Recasting scientific software: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
-  <p class="small"><a href="index.html">SciRecast</a> · <a href="https://github.com/a85tract/RecastEngine">RecastEngine</a> · <a href="https://github.com/a85tract/RecastEngine/blob/main/docs/getting-started.md">This page as markdown</a> · Apache License 2.0</p>
-  </footer>
-</div>
+</main>
+  </div>
 </div>
 
-<script src="assets/js/site.js"></script>
+<footer>
+  <div class="wrap">
+    <p>Recasting scientific software: LLM agents discover, grow, correct and backstop deterministic rules for software modernization.</p>
+    <p><a href="index.html">SciRecast</a> · <a href="https://github.com/a85tract/RecastEngine">RecastEngine</a> · <a href="https://github.com/a85tract/RecastEngine/blob/main/docs/getting-started.md">This page as markdown</a> · Apache License 2.0</p>
+  </div>
+</footer>
+<script src="assets/js/roadmap.js"></script>
 </body>
 </html>

@@ -95,3 +95,20 @@ footer p { margin: 4px 0; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .arch .logo-light { display: none; } :root:not([data-theme="light"]) .arch .logo-dark { display: inline; } }
 :root[data-theme="dark"] .arch .logo-light { display: none; }
 :root[data-theme="dark"] .arch .logo-dark { display: inline; }
+
+/* long-form pages (getting started): numbered sections, prose, code, callout */
+h2 .pn { display: inline-block; min-width: 1.6em; margin-right: .5em; padding: .15em .35em; border-radius: 8px; background: var(--accent-soft); color: var(--accent); font: 600 .6em/1.2 var(--mono); text-align: center; vertical-align: .25em; }
+.callout { max-width: 46em; padding: 14px 18px; background: var(--panel); border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 10px; box-shadow: var(--shadow); color: var(--ink-2); }
+.callout .mono { font-family: var(--mono); color: var(--accent); }
+.prose { max-width: 50em; color: var(--ink-2); }
+.prose > * + * { margin-top: 14px; }
+.prose h3 { margin-top: 32px; font-size: 19px; font-weight: 600; line-height: 1.3; color: var(--ink); scroll-margin-top: 16px; }
+.prose strong, .prose em { color: var(--ink); }
+.prose ol, .prose ul { padding-left: 1.4em; }
+.prose li + li { margin-top: 6px; }
+.prose pre { margin: 0; padding: 14px 16px; background: var(--code-bg); border: 1px solid var(--rule); border-radius: 10px; overflow-x: auto; font: 13px/1.6 var(--mono); color: var(--ink); }
+.prose pre code { font-size: inherit; color: inherit; }
+.prose :not(pre) > code { padding: .1em .35em; background: var(--code-bg); border-radius: 5px; color: var(--ink); overflow-wrap: anywhere; }
+.prose .table-wrap { box-shadow: none; }
+.prose td:first-child { width: auto; }
+.prose thead th:empty { padding: 0; }
