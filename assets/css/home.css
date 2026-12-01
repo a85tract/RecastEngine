@@ -117,3 +117,10 @@ h2 .pn { display: inline-block; min-width: 1.6em; margin-right: .5em; padding: .
 .section-head + .case-head { margin-top: 8px; }
 .case-head h3 { font-size: 20px; }
 .case-head p { color: var(--ink-2); }
+
+/* contact: name and email beside a LinkedIn QR code */
+.contact { display: flex; flex-wrap: wrap; align-items: center; gap: 20px 40px; max-width: 46em; padding: 22px 24px; background: var(--panel); border: 1px solid var(--rule); border-radius: 14px; box-shadow: var(--shadow); }
+.contact > div { display: grid; gap: 4px; margin-right: auto; }
+.contact b { font-family: var(--serif); font-size: 22px; }
+.contact .qr { display: block; padding: 8px; background: #fff; border-radius: 10px; line-height: 0; }
+.contact .qr img { display: block; width: 140px; height: 140px; }
