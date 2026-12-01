@@ -112,3 +112,6 @@ h2 .pn { display: inline-block; min-width: 1.6em; margin-right: .5em; padding: .
 .prose .table-wrap { box-shadow: none; }
 .prose td:first-child { width: auto; }
 .prose thead th:empty { padding: 0; }
+.arch a { cursor: pointer; }
+.arch a:hover rect, .arch a:focus-visible rect { stroke: var(--accent); stroke-width: 1.6; }
+.arch a:hover text { text-decoration: underline; }
