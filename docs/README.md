@@ -13,3 +13,4 @@
 | [`phased-execution.md`](phased-execution.md) | canonical CandidateBundle boundary and transform-independent verification reports |
 | [`observing-a-run.md`](observing-a-run.md) | the read-only run event boundary for UIs, audit stores, and outer orchestration |
 | [`writing-a-plugin.md`](writing-a-plugin.md) | how to extend the engine, and the conformance suite a plugin must satisfy |
+| [`refactor.md`](refactor.md) | the refactor recipe's plugins: a carve-out manifest, the PBS executor, the static and full-model gates, and where each gate's claim stops |
