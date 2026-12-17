@@ -37,8 +37,9 @@ One spine — every recipe is the same five steps
 the slots, which is [architecture.md](architecture.md)'s subject.
 
 They are not equally far along. `translate` runs end to end, gated bit-exact.
-`audit` plans clean on the plugins shipped here. `refactor-todo` declares
-four slots nothing fills yet.
+`audit` plans clean on the plugins shipped here. `refactor-todo` plans
+clean too, and runs wherever a project supplies a carve-out manifest and a
+batch executor ([`refactor.md`](refactor.md)).
 
 ## plan
 
