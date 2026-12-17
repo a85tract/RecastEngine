@@ -86,6 +86,7 @@ td:first-child { color: var(--ink); font-weight: 600; width: 36%; }
 
 footer { margin-top: 80px; padding: 24px 0 48px; border-top: 1px solid var(--rule); font-size: 13.5px; color: var(--ink-3); }
 footer .wrap { max-width: 1320px; }
+.endband { margin-top: 80px; padding: 9px 0; background: var(--accent); color: #fff; text-align: center; font-size: 15px; font-weight: 600; letter-spacing: .04em; }
 footer p { margin: 4px 0; }
 
 @media (max-width: 860px) { .hero { padding-top: 40px; } section { padding-top: 56px; } }
