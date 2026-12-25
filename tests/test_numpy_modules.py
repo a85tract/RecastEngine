@@ -44,11 +44,23 @@ module top_mod
   real(r8) :: table(2) = (/ 1.5_r8, 2.5_r8 /)
   integer :: unset
   real(r8) :: mystery = sin(1.0_r8)
+  real(r8) :: gamma_eos
+  logical :: flag_eos
+  character(len=4) :: label_eos
+  integer, allocatable :: nalloc
+  real(r8) :: pars(npars)
+  real(r8) :: pars2(0:npars, plev)
+  real(r8) :: coef(2, 3) = reshape( (/ 1.0d0, 2.0d0, 3.0d0, 4.0d0, 5.0d0, 6.0d0 /), (/ 2, 3 /) )
+  integer :: ordered(2, 2) = reshape( (/ 1, 2, 3, 4 /), (/ 2, 2 /), order = (/ 2, 1 /) )
 
   type cell_t
     real(r8) :: buf(3)
     integer :: id
+    character(len=6) :: label
   end type cell_t
+  type(cell_t) :: cells(plev)
+  type(cell_t) :: mesh(2, 3)
+  type(other_t) :: elsewhere(2)
 
 contains
 
@@ -79,6 +91,13 @@ def renderer(source: Path) -> Modules:
     )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def companion_sizes(renderer: Modules) -> None:
+    """``npars`` is a parameter of a module the fixture would use-import:
+    the emitter spells it the way every use-imported name is spelled."""
+    renderer.subprograms.companion_globals["npars"] = "_sizes.NPARS"
+
+
 # --- module state ------------------------------------------------------------
 
 
@@ -101,7 +120,10 @@ def test_save_initializers_render_by_form(source: Path, renderer: Modules) -> No
     assert "biggest = np.finfo(np.float64).max  # HUGE(real(r8))" + tail % "float64" in body
     assert "eps_v = np.finfo(np.float64).eps  # EPSILON" + tail % "float64" in body
     assert "ratio = np.float64(0.2857142857142857)" + tail % "float64" in body
-    assert "table = np.array([np.float64('1.5'), np.float64('2.5')])" + tail % "float64" in body
+    assert (
+        "table = np.array([np.float64('1.5'), np.float64('2.5')], dtype=np.float64)"
+        ".reshape((2,), order='F')  # module array state (save-init)"
+    ) in body
 
 
 def test_an_unrecognized_initializer_is_deferred_not_guessed(
@@ -125,8 +147,50 @@ def test_an_unrecognized_initializer_is_deferred_not_guessed(
     assert deferred[0]["block"] == "S001"
     assert "SIN(1.0_r8)" in deferred[0]["reason"]
     # A binding the renderer CAN honour is not deferred.
-    assert "unset = None  # module state (int32), set by init" in body
+    assert "unset = np.int32(0)  # module state (int32), zero until set by init" in body
     assert not any(entry["key"] == "module-state:unset" for entry in report)
+
+
+def test_an_uninitialised_scalar_is_static_storage_at_zero(source: Path, renderer: Modules) -> None:
+    """A plain module scalar with no initializer -- a namelist variable, a
+    value an init routine sets -- exists at its declared type from the
+    start and holds a zero, as the reference's SAVE storage does. ``None``
+    reached the first kernel that read it as a TypeError. An allocatable
+    scalar starts unallocated and stays ``None``."""
+    body, report = renderer.body(renderer._subprogram_nodes(source))
+    assert "gamma_eos = np.float64(0.0)  # module state (float64), zero until set by init" in body
+    assert "flag_eos = False  # module state (bool), zero until set by init" in body
+    assert "label_eos = '    '  # module state (str), set by init" in body
+    assert "nalloc = None  # module state (int32), set by init" in body
+    assert not any(entry["key"].startswith("module-state:gamma_eos") for entry in report)
+
+
+def test_an_explicit_shape_array_sized_by_a_companion_parameter(
+    source: Path, renderer: Modules
+) -> None:
+    """``pars(npars)`` with ``npars`` from a used module is static storage
+    at that extent, spelled through the companion's import; a lower bound
+    other than 1 widens the extent."""
+    body, _ = renderer.body(renderer._subprogram_nodes(source))
+    assert "pars = np.zeros((_sizes.NPARS,), dtype=np.float64)  # module array state" in body
+    assert (
+        "pars2 = np.zeros(((_sizes.NPARS) - (0) + 1, PLEV,), dtype=np.float64)"
+        "  # module array state"
+    ) in body
+
+
+def test_a_reshape_table_folds_column_major(source: Path, renderer: Modules) -> None:
+    """RESHAPE of a constructor to the declared shape is the table in
+    column-major order; an ORDER= this does not fold is refused, not
+    guessed."""
+    body, report = renderer.body(renderer._subprogram_nodes(source))
+    assert (
+        "coef = np.array([np.float64('1.0e0'), np.float64('2.0e0'), np.float64('3.0e0'), "
+        "np.float64('4.0e0'), np.float64('5.0e0'), np.float64('6.0e0')], dtype=np.float64)"
+        ".reshape((2, 3,), order='F')  # module array state (save-init)"
+    ) in body
+    assert any(line.startswith("ordered = None  # AGENT_QUEUE:") for line in body)
+    assert any(entry["key"] == "module-state:ordered" for entry in report)
 
 
 # --- factories ---------------------------------------------------------------
@@ -135,13 +199,38 @@ def test_an_unrecognized_initializer_is_deferred_not_guessed(
 def test_a_derived_type_gets_a_factory(source: Path, renderer: Modules) -> None:
     body, _ = renderer.body(renderer._subprogram_nodes(source))
     at = body.index("def _make_cell_t():")
-    assert body[at + 1 : at + 6] == [
+    assert body[at + 1 : at + 7] == [
         '    """factory for type(cell_t) (components per Derived_Type_Def)."""',
         "    o = _new_derived()",
         "    o.buf = np.zeros((3,))",
         "    o.id = 0",
+        "    o.label = '      '",
         "    return o",
     ]
+
+
+def test_a_derived_type_module_array_is_records_at_the_declared_shape(
+    source: Path, renderer: Modules
+) -> None:
+    """An explicit-shape module array of a derived type holds a record per
+    element from the start (Phantom's ``warningdb(maxwarningdb)``, whose
+    first write is ``warningdb(j)%wherefrom = ''``); a float64 zero buffer
+    there was the one typed zero that did not follow the declared type. A
+    type nothing here defines still gets a bare record per element."""
+    body, report = renderer.body(renderer._subprogram_nodes(source))
+    assert (
+        "cells = _derived_records(_make_cell_t, (PLEV,))  # module array state "
+        "(UNKNOWN(TYPE(CELL_T))), records set by init"
+    ) in body
+    assert (
+        "mesh = _derived_records(_make_cell_t, (2, 3,))  # module array state "
+        "(UNKNOWN(TYPE(CELL_T))), records set by init"
+    ) in body
+    assert (
+        "elsewhere = _derived_records(_new_derived, (2,))  # module array state "
+        "(UNKNOWN(TYPE(OTHER_T))), records set by init"
+    ) in body
+    assert not any(entry["key"] in ("module-state:cells", "module-state:mesh") for entry in report)
 
 
 # --- the header --------------------------------------------------------------
@@ -294,7 +383,7 @@ def test_constant_state_starts_at_the_setters_constant(
         "method = METHOD_DEFAULT  # module state (int32), what init_method sets it to "
         "and nothing else writes"
     ) in body
-    assert "other = None  # module state (int32), set by init" in body
+    assert "other = np.int32(0)  # module state (int32), zero until set by init" in body
     assert not any(entry["key"].startswith("module-state:") for entry in report)
 
 

@@ -766,12 +766,15 @@ end module wp_mod
     assert {r["name"]: r["expr"].dtype for r in resolved} == {"x": "float32", "e": "float32"}
 
 
-def test_a_fold_the_compiler_does_in_single_is_refused_not_widened(tmp_path: Path) -> None:
-    """``0.1 * 3`` in a double constant: two default-real operands (the
-    integer is promoted to single, not double) are multiplied in single by
-    the compiler, and this renderer has no single-precision arithmetic --
-    so it says so rather than multiplying in double. One default-real
-    literal beside a double is exact, and stays."""
+def test_a_fold_the_compiler_does_in_single_is_folded_in_single_through_use(tmp_path: Path) -> None:
+    """``0.1 * 3`` in a double constant: a default-real operand and an
+    integer (promoted to single, not double) are multiplied in single by
+    the compiler, then stored widened; ``0.1 * 3.0`` in a single constant
+    likewise. The fold evaluates them in NumPy float32 (``fold32``), never
+    in double. One default-real literal beside a double is exact, and
+    stays."""
+    import numpy as np
+
     from recast.transform.numpy.constants import use_constants_module
 
     src = """\
@@ -786,9 +789,12 @@ end module mix_mod
     _write(tmp_path, "mix.f90", src)
     fine = use.resolve(["fine"], [tmp_path / "mix.f90"])
     assert "np.float32('0.5')" in use_constants_module(fine, "mix_mod")
+    want = np.float64(np.float32(np.float32(0.1) * np.float32(3)))
     for name in ("coarse", "single"):
-        with pytest.raises(expr.UnsupportedExpression, match=name):
-            use_constants_module(use.resolve([name], [tmp_path / "mix.f90"]), "mix_mod")
+        table = use_constants_module(use.resolve([name], [tmp_path / "mix.f90"]), "mix_mod")
+        scope: dict[str, object] = {}
+        exec(table, scope)
+        assert scope[name.upper()] == want, table
 
 
 # --- block boundaries as shared vocabulary -----------------------------------
@@ -856,11 +862,14 @@ def test_a_main_program_borrows_its_own_name(tmp_path: Path) -> None:
     assert record["module"] == "driver"
 
 
-def test_a_file_of_bare_subprograms_borrows_the_file_stem(tmp_path: Path) -> None:
-    """There is no module name to use, but a Unit still needs a stable uid."""
+def test_a_file_of_bare_subprograms_is_named_after_the_file_stem(tmp_path: Path) -> None:
+    """There is no module name to use, but a Unit still needs a stable uid:
+    the synthetic module ``<stem>_mod`` the frontend reads the file as, its
+    procedures recorded as externals (``is_module`` false)."""
     src = "subroutine loose(x)\n  real :: x\n  x = x + 1.0\nend subroutine loose\n"
     record = interface.extract(_write(tmp_path, "helpers.f90", src), kind_assumptions=KINDS)
-    assert record["module"] == "helpers"
+    assert record["module"] == "helpers_mod"
+    assert record["is_module"] is False
     assert [s["name"] for s in record["subprograms"]] == ["loose"]
 
 
@@ -1198,6 +1207,56 @@ def test_pointer_association_and_nullify_are_writes(tmp_path: Path) -> None:
     assert blocks["B007"] == {"id": "B007", "reads": [], "writes": ["hook"]}
 
 
+HOLDER = """\
+module holder_mod
+  implicit none
+  type inner_t
+    real, pointer :: mask(:, :) => null()
+  end type inner_t
+  type outer_t
+    type(inner_t) :: general
+  end type outer_t
+contains
+  subroutine repoint(model, buf, k, spare)
+    type(outer_t), intent(inout) :: model
+    real, intent(in), target :: buf(:, :)
+    integer, intent(in) :: k
+    real, pointer :: spare(:)
+    model % general % mask => buf
+    nullify(model % general % mask)
+    nullify(model % general % mask, spare)
+    model % general % mask(k, 1) = 0.0
+  end subroutine repoint
+end module holder_mod
+"""
+
+
+def test_a_pointer_component_repointed_or_nullified_writes_its_object(tmp_path: Path) -> None:
+    """``nullify(model%general%mask)`` writes ``model``: a component name is
+    an attribute on either side, and the translation says
+    ``model.general.mask = None``. Walking every name of the object list
+    reported ``general`` and ``mask`` as writes nothing on the target side
+    spells, which failed the one block of CISM's ``glissade_initialise``
+    that stopped being deferred once its logger call became a no-op. A
+    pointer component re-pointed is the same write, and used to be no
+    write at all -- the one direction this analysis may not err in."""
+    from recast.fortran import rwset
+
+    src = _write(tmp_path, "holder.f90", HOLDER)
+    record = interface.extract(src, kind_assumptions=KINDS)
+    node = next(
+        s
+        for s in walk(parse(src), f03.Subroutine_Subprogram)
+        if str(walk(s, f03.Subroutine_Stmt)[0].children[1]).lower() == "repoint"
+    )
+    blocks = {b["id"]: b for b in rwset.block_rwsets(node, rwset.scope_for(record, "repoint"))}
+    assert blocks["B001"] == {"id": "B001", "reads": ["buf"], "writes": ["model"]}, "=> buf"
+    assert blocks["B002"] == {"id": "B002", "reads": [], "writes": ["model"]}, "nullify"
+    assert blocks["B003"] == {"id": "B003", "reads": [], "writes": ["model", "spare"]}
+    # The assignment path, for comparison: the same root, the subscript read.
+    assert blocks["B004"] == {"id": "B004", "reads": ["k"], "writes": ["model"]}
+
+
 def test_an_internal_write_writes_its_unit(tmp_path: Path) -> None:
     """``write(label, *) s`` fills a character variable; ``write(6, *) s`` goes
     to a log and carries no dataflow at all."""
@@ -1216,6 +1275,86 @@ def test_an_externals_entry_says_which_arguments_a_procedure_writes(tmp_path: Pa
     nothing, which is wrong in whichever direction it actually behaves."""
     blocks = _construct_blocks(tmp_path, externals={"endrun": {"out_positions": [0]}})
     assert blocks["B009"] == {"id": "B009", "reads": [], "writes": ["label"]}
+
+
+POINTER_COMPONENTS = """\
+module links_mod
+  implicit none
+  type slot_t
+    real, pointer :: r => null()
+  end type slot_t
+  type cell_t
+    type(cell_t), pointer :: next => null()
+    type(slot_t) :: slots(3)
+  end type cell_t
+contains
+  subroutine link(this, first, x, k, other)
+    type(cell_t), intent(inout) :: this
+    type(cell_t), pointer, intent(in) :: first
+    real, target, intent(in) :: x
+    integer, intent(in) :: k
+    real, pointer :: other
+    this%next => first
+    this%next%next => null()
+    this%slots(k)%r => x
+    nullify(this%slots(k)%r, other)
+  end subroutine link
+end module links_mod
+"""
+
+
+def test_a_component_pointer_assignment_writes_the_object(tmp_path: Path) -> None:
+    """``this%next => first`` writes ``this`` and reads ``first``, as
+    ``this%next = first`` would; a component target (fparser's
+    ``Data_Pointer_Object``) used to record no write at all. ``nullify`` of
+    a component is the same write; taking every name under it counted the
+    component and the subscript as writes of their own."""
+    from recast.fortran import rwset
+
+    src = _write(tmp_path, "links.f90", POINTER_COMPONENTS)
+    record = interface.extract(src)
+    node = next(s for s in walk(parse(src), f03.Subroutine_Subprogram))
+    blocks = {b["id"]: b for b in rwset.block_rwsets(node, rwset.scope_for(record, "link"))}
+    assert blocks["B001"] == {"id": "B001", "reads": ["first"], "writes": ["this"]}
+    assert blocks["B002"] == {"id": "B002", "reads": [], "writes": ["this"]}
+    assert blocks["B003"] == {"id": "B003", "reads": ["k", "x"], "writes": ["this"]}
+    assert blocks["B004"] == {"id": "B004", "reads": ["k"], "writes": ["other", "this"]}
+
+
+LOOKED_UP = """\
+module lookup_mod
+  implicit none
+  type table_t
+    real :: states(3)
+    character(len=8) :: names(3)
+  end type table_t
+contains
+  integer function find_index(names, name)
+    character(len=*), intent(in) :: names(:), name
+    find_index = 1
+  end function find_index
+
+  subroutine looked_up(t, urban)
+    type(table_t), intent(in) :: t
+    real, intent(out) :: urban
+    urban = t%states(find_index(t%names, 'urban'))
+  end subroutine looked_up
+end module lookup_mod
+"""
+
+
+def test_a_component_actual_of_a_constructor_shaped_call_reads_its_root(tmp_path: Path) -> None:
+    """``find_index(t%names, 'urban')`` parses as a structure constructor
+    and its component actual as ``Proc_Component_Ref``; the read is of
+    ``t``, as through a ``Data_Ref`` -- walking the children counted
+    ``names`` as a read of its own, which no translation makes."""
+    from recast.fortran import rwset
+
+    src = _write(tmp_path, "lookup.f90", LOOKED_UP)
+    record = interface.extract(src)
+    node = next(s for s in walk(parse(src), f03.Subroutine_Subprogram))
+    blocks = {b["id"]: b for b in rwset.block_rwsets(node, rwset.scope_for(record, "looked_up"))}
+    assert blocks["B001"] == {"id": "B001", "reads": ["t"], "writes": ["urban"]}
 
 
 # --- source-side rwset: shadowing and companion knowledge --------------------
@@ -2503,22 +2642,21 @@ def test_a_conversion_is_folded_at_its_result_kind(tmp_path: Path) -> None:
     assert scope["R_DOUBLE"] == single_tenth, "the literal was single before it was widened"
 
 
-def test_a_fold_the_compiler_does_in_single_is_skipped_not_widened(tmp_path: Path) -> None:
+def test_a_fold_the_compiler_does_in_single_is_folded_in_single(tmp_path: Path) -> None:
     """``0.1 * 3`` in a double constant is multiplied in single by the
     compiler (the integer is promoted to the *single* real); ``2.0 *
-    tenth`` in a single constant likewise. This renderer has no
-    single-precision arithmetic, so it says so instead of multiplying in
-    double. A lone default-real literal beside a double stays: one single
-    operand is widened at its first operation, exactly."""
+    tenth`` in a single constant likewise. The fold evaluates both in NumPy
+    float32 (``fold32``), never in double. A lone default-real literal
+    beside a double stays: one single operand is widened at its first
+    operation, exactly."""
     import numpy as np
 
     record, scope = _kinded(tmp_path)
     assert scope["FINE"] == np.float32(0.5) * np.float64(np.pi), "0.5 exact; the product double"
-    for name in ("coarse", "twice"):
-        parameter = _param(record, name)
-        assert parameter["kind"] == "skip", name
-        assert "single" in parameter["payload"], parameter["payload"]
-        assert name.upper() not in scope
+    assert _param(record, "coarse")["storage"] == "fold32"
+    assert scope["COARSE"] == np.float64(np.float32(np.float32(0.1) * np.float32(3)))
+    assert _param(record, "twice")["storage"] == "fold32"
+    assert scope["TWICE"] == np.float64(np.float32(np.float32(2.0) * np.float32(scope["TENTH"])))
     # A single constant initialized from a double literal is rounded to
     # single, and a default-real one is single: what the compiler stores.
     assert scope["TENTH"] == np.float64(np.float32(0.1))
@@ -3795,3 +3933,120 @@ def test_a_setter_that_also_writes_under_an_if_still_fixes_its_constants(tmp_pat
     refusals so the boundary is in one place."""
     record = interface.extract(_write(tmp_path, "methods.f90", METHODS), kind_assumptions=KINDS)
     assert sorted(record["constant_state"]) == ["method", "verbose"]
+
+
+RUNTIME_BOUNDS = """\
+module gridm
+  implicit none
+  integer :: m, buff_size
+  real, allocatable :: x_cb(:), x_cc(:), rho_sf(:, :), scratch(:)
+contains
+  subroutine init(mm, b)
+    integer, intent(in) :: mm, b
+    m = mm
+    buff_size = b
+    allocate(x_cb(-1 - buff_size:m + buff_size))
+    allocate(x_cc(-buff_size:m + buff_size))
+  end subroutine init
+
+  subroutine regrid()
+    if (allocated(x_cc)) deallocate(x_cc)
+    allocate(x_cc(-buff_size:m + buff_size))
+  end subroutine regrid
+
+  subroutine two_sites(flag)
+    logical, intent(in) :: flag
+    if (flag) then
+      allocate(rho_sf(-buff_size:m + buff_size, -buff_size:m + buff_size))
+    else
+      allocate(rho_sf(-buff_size:m + buff_size, 0:0))
+    end if
+  end subroutine two_sites
+
+  subroutine private_bound(lo)
+    integer, intent(in) :: lo
+    allocate(scratch(lo - buff_size:m))
+  end subroutine private_bound
+end module gridm
+"""
+
+
+def test_an_allocate_lower_bound_may_be_an_expression_over_module_state(tmp_path: Path) -> None:
+    """MFC allocates its grid as ``x_cb(-1 - buff_size:m + buff_size)`` with
+    ``buff_size`` and ``m`` module state: every reader can spell that shift,
+    so the record keeps it. Two sites whose lower bounds disagree
+    (``rho_sf``), or a bound reading a dummy of the allocating routine
+    (``scratch``), stay conflicting -- and the record says which sites."""
+    from recast.fortran import interface
+    from recast.fortran.interface import CONFLICTING_BOUNDS
+
+    record = interface.extract(_write(tmp_path, "gridm.f90", RUNTIME_BOUNDS))
+    bounds = record["module_allocate_bounds"]
+    assert [d["lb"].replace(" ", "") for d in bounds["x_cb"]] == ["-1-buff_size"]
+    assert [d["lb"].replace(" ", "") for d in bounds["x_cc"]] == ["-buff_size"], (
+        "the same expression at two sites is one answer"
+    )
+    assert bounds["rho_sf"] == CONFLICTING_BOUNDS
+    assert bounds["scratch"] == CONFLICTING_BOUNDS
+    conflicts = record["module_allocate_conflicts"]
+    assert "line 22" in conflicts["rho_sf"] and "line 24" in conflicts["rho_sf"], conflicts
+    assert "only the allocating subprogram" in conflicts["scratch"], conflicts
+    assert "x_cb" not in conflicts and "x_cc" not in conflicts
+
+
+def test_a_subscript_of_a_module_allocatable_reads_its_allocate_lower_bound_names(
+    tmp_path: Path,
+) -> None:
+    """``x_cc(i)`` with ``allocate(x_cc(-buff_size:m + buff_size))`` in the
+    init routine: the translation spells ``x_cc[(i) - (- buff_size)]`` and
+    reads ``buff_size``; the declaration's ``(:)`` says nothing, so the
+    source side has to read the module-wide ALLOCATE record the same way,
+    or every such block disagrees at the gate (MFC, nine units)."""
+    from recast.fortran import interface, rwset
+
+    src = _write(tmp_path, "gridm.f90", RUNTIME_BOUNDS)
+    record = interface.extract(src)
+    source = RUNTIME_BOUNDS.replace(
+        "  subroutine regrid()\n",
+        "  subroutine probe(i, v)\n    integer, intent(in) :: i\n    real, intent(out) :: v\n"
+        "    v = x_cc(i) + rho_sf(1, 1)\n  end subroutine probe\n\n  subroutine regrid()\n",
+    )
+    src = _write(tmp_path, "gridm.f90", source)
+    record = interface.extract(src)
+    node = next(
+        s
+        for s in walk(parse(src), f03.Subroutine_Subprogram)
+        if str(walk(s, f03.Subroutine_Stmt)[0].children[1]).lower() == "probe"
+    )
+    blocks = {b["id"]: b for b in rwset.block_rwsets(node, rwset.scope_for(record, "probe"))}
+    assert blocks["B001"]["reads"] == ["buff_size", "i", "rho_sf", "x_cc"], blocks
+
+
+def test_a_companion_s_allocatable_reads_its_allocate_lower_bound_names_too(
+    tmp_path: Path,
+) -> None:
+    """``y_cc(k)`` in m_riemann_state over m_global_parameters' ``allocate
+    (y_cc(-buff_size:n + buff_size))``: the rank table lists only this
+    module's names, so a companion's array fell past the array branch and
+    never asked for its bound reads (seven MFC units at the gate)."""
+    from recast.fortran import interface, rwset
+
+    grid = interface.extract(_write(tmp_path, "gridm.f90", RUNTIME_BOUNDS))
+    reader = """\
+module readm
+  use gridm, only: x_cc
+  implicit none
+contains
+  subroutine probe(i, v)
+    integer, intent(in) :: i
+    real, intent(out) :: v
+    v = x_cc(i)
+  end subroutine probe
+end module readm
+"""
+    src = _write(tmp_path, "readm.f90", reader)
+    record = interface.extract(src)
+    node = walk(parse(src), f03.Subroutine_Subprogram)[0]
+    scope = rwset.scope_for(record, "probe", companions=(grid,))
+    blocks = {b["id"]: b for b in rwset.block_rwsets(node, scope)}
+    assert blocks["B001"]["reads"] == ["buff_size", "i", "x_cc"], blocks

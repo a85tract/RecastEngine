@@ -254,19 +254,30 @@ def test_an_initializer_the_token_pass_cannot_read_is_parsed(tmp_path: Path) -> 
     ``np.array([(COS(REAL(K)), K = 1, NQ)])``, a ``SyntaxError`` that takes
     the whole module down at import rather than the one line it could not
     translate.
-    """
-    source = _write(tmp_path, "quadpack_like", IMPLIED_DO_PARAMETER)
-    statements, _ = build(source, "q")
-    record = interface.extract(source)
-    subprogram = next(s for s in record["subprograms"] if s["name"] == "q")
-    parameter = subprogram["local_parameters"][0]
-    own = frozenset({parameter["name"]})
 
-    value = Subprograms._parameter_value(
-        Subprograms.__new__(Subprograms), parameter["init_expr"].strip(), own, statements
-    )
-    compile(value, "<initializer>", "eval")
-    assert eval(value, {"np": np, "math": math, "NQ": 4}).shape == (4,)
+    Default REAL is binary32, so its COS is the runtime's ``_f4_fn``: the
+    value is evaluated where a generated module evaluates it, beside the
+    inlined runtime. The real(8) twin names no binary32 shim.
+    """
+    for spelling, single in ((IMPLIED_DO_PARAMETER, True), (_DOUBLE_PARAMETER, False)):
+        source = _write(tmp_path, "quadpack_like", spelling)
+        statements, _ = build(source, "q")
+        record = interface.extract(source)
+        subprogram = next(s for s in record["subprograms"] if s["name"] == "q")
+        parameter = subprogram["local_parameters"][0]
+        own = frozenset({parameter["name"]})
+
+        value = Subprograms._parameter_value(
+            Subprograms.__new__(Subprograms), parameter["init_expr"].strip(), own, statements
+        )
+        compile(value, "<initializer>", "eval")
+        assert ("_f4" in value) is single, value
+        assert eval(value, {**_runtime_namespace(), "NQ": 4}).shape == (4,)
+
+
+_DOUBLE_PARAMETER = IMPLIED_DO_PARAMETER.replace("real,", "real(8),").replace(
+    "real(k)", "real(k, 8)"
+)
 
 
 def test_an_implied_do_is_the_constructor_not_an_element_of_it(tmp_path: Path) -> None:
@@ -274,24 +285,29 @@ def test_an_implied_do_is_the_constructor_not_an_element_of_it(tmp_path: Path) -
 
     numpy broadcasts the wrong one rather than refusing it, so the error
     surfaces as an answer.
+
+    Default REAL is binary32, so the store rounds the constructor (``_f4``);
+    the real(8) twin stores it as it is.
     """
     source = """\
 module ac
 implicit none
 contains
 subroutine s(a, b)
-real, intent(out) :: a(3), b(4)
-a = (/ (2.0*k, k = 1, 3) /)
-b = (/ 0.0, (2.0*k, k = 1, 3) /)
+real{kind}, intent(out) :: a(3), b(4)
+a = (/ (2.0{d}*k, k = 1, 3) /)
+b = (/ 0.0{d}, (2.0{d}*k, k = 1, 3) /)
 end subroutine
 end module
 """
-    statements, nodes = build(_write(tmp_path, "ac", source), "s")
-    lone, mixed = (statements.render(node, 1)[0] for node in nodes[:2])
-    assert "np.array([[" not in lone
-    assert lone.endswith("np.array([(F32_2P0 * k) for k in range(1, I_3 + 1)])")
-    # Beside other elements it is spliced, which is the same shape claim.
-    assert "*[(F32_2P0 * k) for k in range(1, I_3 + 1)]" in mixed
+    for kind, d, lit, store in (("", "", "F32_2P0", "_f4({})"), ("(8)", "d0", "F_2P0E0", "{}")):
+        statements, nodes = build(_write(tmp_path, "ac", source.format(kind=kind, d=d)), "s")
+        lone, mixed = (statements.render(node, 1)[0] for node in nodes[:2])
+        assert "np.array([[" not in lone
+        array = f"np.array([({lit} * k) for k in range(1, I_3 + 1)])"
+        assert lone.endswith(store.format(array)), lone
+        # Beside other elements it is spliced, which is the same shape claim.
+        assert f"*[({lit} * k) for k in range(1, I_3 + 1)]" in mixed
 
 
 # --- #10: EXIT and CYCLE naming an enclosing construct ------------------------
@@ -977,20 +993,18 @@ end module
 """
 
 
-def test_a_type_bound_call_with_arguments_is_refused_and_without_is_a_no_op(
+def test_a_type_bound_call_is_the_bound_procedure_called_on_the_object(
     tmp_path: Path,
 ) -> None:
     """A type-bound call carrying arguments is value-bearing -- ``obj%pack(state,
     buf)`` writes through ``buf`` -- and dropping it to a bare ``pass`` loses
-    the write silently (#6). It is refused. An argument-less call passes no
-    value and stays the no-op the pipeline emits; this engine used to refuse
-    both, which was the last `emit_diff` pair on CAM."""
-    from recast.transform.rules import NoRule
-
+    the write silently (#6). It used to be refused, and an argument-less one
+    was the no-op the pipeline emitted; both are now the call to the
+    procedure the type binds, the object at its passed-object dummy
+    (``tests/test_type_bound.py`` has the rule in full)."""
     statements, nodes = build(_write(tmp_path, "box", TYPE_BOUND_CALLS), "driver")
-    assert statements.render(nodes[0], 1) == ["    pass  # b%reset (OOP method stub)"]
-    with pytest.raises(NoRule, match="type-bound call b%store with arguments"):
-        statements.render(nodes[1], 1)
+    assert statements.render(nodes[0], 1) == ["    b = box_reset(b)"]
+    assert statements.render(nodes[1], 1) == ["    b = box_store(b, x)"]
 
 
 # --- an intrinsic over a substring actual --------------------------------------

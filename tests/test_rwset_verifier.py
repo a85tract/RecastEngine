@@ -172,6 +172,43 @@ def test_a_waived_block_is_named_in_the_verdict(verify) -> None:
     assert verdict.metrics["blocks_waived"] == 1
 
 
+def test_a_waiver_keyed_by_source_lines_outlives_a_renumbering(verify) -> None:
+    """Block ids are the transform's chunking: a rule that starts splitting
+    or merging blocks differently renumbers everything after it, and a
+    survey's waivers keyed under one engine missed every block under the
+    next (NJOY's ``covcal/B065`` became ``covcal/B066``). The source lines
+    the block came from do not move, so ``fill/L12-L14`` names the block
+    whatever its number is -- and the verdict names it both ways."""
+    block = {**_block("B001", ["nonsense"], []), "source": [12, 14]}
+    verdict = verify(
+        _candidate([block]),
+        waivers={"fill/L12-L14": "external I/O, no comparable dataflow"},
+    )
+    assert verdict.confidence is Confidence.SAMPLED
+    assert "fill/B001 (fill/L12-L14): external I/O" in verdict.detail
+    assert verdict.metrics["blocks_waived"] == 1
+    # The block's own id still works, and is named with its stable key.
+    verdict = verify(_candidate([block]), waivers={"fill/B001": "by id"})
+    assert verdict.confidence is Confidence.SAMPLED
+    assert "fill/B001 (fill/L12-L14): by id" in verdict.detail
+
+
+def test_a_disagreeing_block_is_named_with_the_key_a_waiver_can_use(verify) -> None:
+    """What the operator reads off the failure is what they write into a
+    waiver: the stable key beside the id, and on the failure record."""
+    block = {**_block("B001", ["nonsense"], []), "source": [12, 14]}
+    verdict = verify(_candidate([block]))
+    assert verdict.confidence is Confidence.FAILED
+    assert "fill/B001 (fill/L12-L14)" in verdict.detail
+    assert verdict.metrics["failures"][0]["source"] == "fill/L12-L14"
+    # A protocol that recorded no source span matches by id alone, and says
+    # nothing it does not know.
+    verdict = verify(_candidate([_block("B001", ["nonsense"], [])]))
+    assert verdict.confidence is Confidence.FAILED
+    assert "fill/B001" in verdict.detail and "(fill/L" not in verdict.detail
+    assert "source" not in verdict.metrics["failures"][0]
+
+
 # --- name resolution ---------------------------------------------------------
 
 
@@ -356,6 +393,38 @@ def test_a_raise_nested_in_a_branch_is_scaffolding(verify) -> None:
     assert verdict.confidence is Confidence.SAMPLED, verdict.detail
 
 
+def test_the_value_a_raise_carries_is_a_read(verify) -> None:
+    """``call exit(iexit)`` is ``raise SystemExit(iexit)``: the exception
+    class is scaffolding, but the status it carries is the source's own
+    read of ``iexit`` (WW3's extcde failed the gate over it). The read is
+    counted whether the raise is a block on its own or nested in a
+    contained branch, and a source that does not read it disagrees."""
+    nested = EMITTED.replace(
+        "        if flag:\n            out[i] = acc\n",
+        "        if flag:\n            raise SystemExit(out)  # call exit\n",
+    )
+    alone = EMITTED.replace(
+        "    gam = 0.0\n    if want_gam:\n        gam = acc * CPAIR\n",
+        "    raise SystemExit(gam)  # call exit\n    if want_gam:\n        gam = acc * CPAIR\n",
+    )
+    exit_block = {"subprogram": "fill", "block": "B003", "reads": ["gam"], "writes": []}
+    for emitted, block in (
+        (nested, _block("B002", ["acc", "flag", "i", "n", "out", "pool"], ["acc", "i"])),
+        (alone, {**exit_block, "lines": [8, 8]}),
+    ):
+        candidate = _candidate([_block("B001", [], ["acc"]), block])
+        candidate.files = {Path("demo_numpy.py"): emitted.encode()}
+        verdict = verify(candidate)
+        assert verdict.confidence is Confidence.SAMPLED, verdict.detail
+        without = {**block, "reads": [r for r in block["reads"] if r not in ("out", "gam")]}
+        candidate = _candidate([_block("B001", [], ["acc"]), without])
+        candidate.files = {Path("demo_numpy.py"): emitted.encode()}
+        verdict = verify(candidate)
+        assert verdict.confidence is Confidence.FAILED
+        failure = verdict.metrics["failures"][0]
+        assert failure["reads_target_only"] in (["out"], ["gam"]), failure
+
+
 def test_a_copy_out_writes_its_target(verify) -> None:
     """``_f_copy_out(u, tridiag(...))`` is how the runtime fills a caller's
     out-argument buffer; the target is written, not read (CLM-ml's
@@ -530,3 +599,35 @@ def test_a_procedure_name_the_function_binds_is_a_variable() -> None:
     unbound = "def cauchy(pt):\n    bnd = scale * pt[0]\n"
     reads, writes = span_rwset(pyast.parse(unbound), 2, 2, protocol, own="cauchy")
     assert reads == {"pt"} and writes == {"bnd"}, "nothing binds scale here: a procedure"
+
+
+def test_a_renamed_alias_attribute_reads_back_like_a_renamed_local() -> None:
+    """A sibling's global named after a Python keyword or a reserved name is
+    emitted with the ``pysafe`` suffix -- ``_wa.as_`` for WW3's module
+    pointer ``as``, ``_wg.len_`` for ``len`` -- exactly as a local would be,
+    and reads back the same way. Left as ``as_``, every block touching it
+    disagreed with the source."""
+    import ast as pyast
+
+    from recast.transform.numpy.vocabulary import RESERVED
+
+    code = "def init():\n    _wa.as_ = _wg.len_ + _wg.si\n"
+    protocol = Protocol(aliases=frozenset({"_wa", "_wg"}), reserved=RESERVED)
+    reads, writes = span_rwset(pyast.parse(code), 2, 2, protocol)
+    assert reads == {"len", "si"}
+    assert writes == {"as"}
+
+
+def test_an_association_the_construct_never_uses_is_no_write(tmp_path: Path) -> None:
+    """The translation binds only the names the body uses; ELM's
+    ``leafn_storage => veg_ns%leafn_storage`` was counted on this side alone."""
+    from recast.fortran._parse import f03, parse, walk
+    from recast.fortran.rwset import names_used
+
+    source = tmp_path / "s.f90"
+    source.write_text(
+        "subroutine s(a, b, x)\n  real :: a, b, x\n  associate (p => a, q => b)\n"
+        "    x = p\n  end associate\nend subroutine s\n"
+    )
+    (construct,) = walk(parse(source), f03.Associate_Construct)
+    assert names_used(construct) == {"a", "b", "x", "p"}

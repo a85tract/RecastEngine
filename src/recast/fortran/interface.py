@@ -58,11 +58,31 @@ class UnknownOverride(RecastError):
     """
 
 
-KIND_FN_RE = re.compile(r"selected_real_kind\s*\(\s*(?:p\s*=\s*)?(\d+)", re.I)
+KIND_FN_RE = re.compile(
+    r"selected_real_kind\s*\(\s*(?:p\s*=\s*)?(\d+)\s*(?:,\s*(?:r\s*=\s*)?(\d+))?", re.I
+)
 INT_KIND_FN_RE = re.compile(r"selected_int_kind\s*\(\s*(\d+)", re.I)
 KIND_OF_RE = re.compile(r"^kind\(([^)]*)\)$", re.I)
 INT_LITERAL_RE = re.compile(r"^[-+]?\d+$")
 REAL_LITERAL_RE = re.compile(r"^[-+]?(\d+\.\d*|\.\d+|\d+)([de][-+]?\d+)?$")
+
+EXTENDED_REAL_KINDS = frozenset({"float80", "float128"})
+"""The dtypes a real kind wider than double resolves to: gfortran's kind 10
+(``selected_real_kind(18)``) and kind 16 (``selected_real_kind(30)``). They
+are names for a fact, not widths any target here computes in: an entity of
+one is refused where it is used, never computed at double."""
+
+
+UNCOMPUTED_REAL_KINDS = frozenset({"float80"})
+"""The extended kinds no target here computes in: gfortran's kind 10, the x87
+80-bit format. Kind 16 is IEEE binary128, which the NumPy translation carries
+(numpy-quaddtype, the gfortran runtime's own intrinsics)."""
+
+
+def wider_than_double(dtype: Any) -> bool:
+    """Whether a dtype names a real kind past double precision."""
+    return str(dtype) in EXTENDED_REAL_KINDS
+
 
 ISO_FORTRAN_ENV_KINDS = {
     "real32": "float32",
@@ -221,7 +241,23 @@ def _kind_dtype(init: str, resolved: dict[str, str]) -> str | None:
         return resolved[init]
     m = KIND_FN_RE.search(init)
     if m:
-        return "float64" if int(m.group(1)) >= 10 else "float32"
+        # gfortran's choice: single holds 6 digits and a range of 37,
+        # double 15 and 307; ``selected_real_kind(15, 307)`` (CARMA, COSP)
+        # names the range too and picks the same double. Past double it
+        # picks the x87 extended kind (18 digits, 4931) and then the
+        # binary128 one -- both wider than any real this engine computes
+        # in, and named as such rather than folded to a double: a
+        # ``real(qp)`` typed float64 would compute the double where the
+        # Fortran carries thirty digits, and no gate would say so.
+        precision = int(m.group(1))
+        range_ = int(m.group(2)) if m.group(2) else None
+        if precision <= 6 and (range_ or 0) <= 37:
+            return "float32"
+        if precision <= 15 and (range_ or 0) <= 307:
+            return "float64"
+        if precision <= 18 and (range_ or 0) <= 4931:
+            return "float80"
+        return "float128"
     m = INT_KIND_FN_RE.search(init)
     if m:
         # selected_int_kind(r) is decimal *range*; 9 is the most a 32-bit
@@ -245,7 +281,9 @@ def _kind_dtype(init: str, resolved: dict[str, str]) -> str | None:
     return None
 
 
-def resolve_kind_map(module_params: list[dict[str, Any]]) -> dict[str, str]:
+def resolve_kind_map(
+    module_params: list[dict[str, Any]], supplied: dict[str, str] | None = None
+) -> dict[str, str]:
     """Map kind-parameter names (``r8``) to numpy dtype strings.
 
     Passes over the parameters until one changes nothing, because a kind
@@ -254,6 +292,11 @@ def resolve_kind_map(module_params: list[dict[str, Any]]) -> dict[str, str]:
     leave the second unresolved -- which reaches the f2py wrapper as a dummy
     argument whose type it cannot spell, and the whole subprogram drops out
     of the bit-exact gate over a name.
+
+    ``supplied`` are the kinds the module sees from outside -- its USEs and
+    the operator's assumptions -- behind its own: Duo's timer declares
+    ``trk = rk`` with ``rk`` from ``use accuracy``, and read against its own
+    parameters alone ``real(trk)`` stayed ``UNKNOWN_REAL_KIND(trk)``.
     """
     resolved: dict[str, str] = {}
     pending = {
@@ -262,7 +305,7 @@ def resolve_kind_map(module_params: list[dict[str, Any]]) -> dict[str, str]:
     while pending:
         progressed = False
         for name, init in list(pending.items()):
-            dtype = _kind_dtype(init, resolved)
+            dtype = _kind_dtype(init, {**(supplied or {}), **resolved})
             if dtype is None:
                 continue
             resolved[name] = dtype
@@ -332,7 +375,11 @@ def dtype_of(base_type: str | None, kind: str | None, kind_map: dict[str, str]) 
     if bt == "REAL":
         if kind_map.get(k, "").startswith("float"):
             return kind_map[k]
-        if k in ("8", ""):
+        if k in ("4", "8", ""):
+            # The bare kind numbers are the language's own spelling of the
+            # two widths (``real(4)`` / ``real(8)``), not a parameter of any
+            # module: ``real(4)`` left as an unknown kind made every default-
+            # real actual a wildcard between a ``_r4`` and a ``_r8`` specific.
             return "float64" if k == "8" else "float32"
         return f"UNKNOWN_REAL_KIND({k})"
     if bt == "INTEGER":
@@ -533,6 +580,50 @@ def procedure_declarations(spec_part: Any) -> dict[str, str | None]:
     return declared
 
 
+def procedure_pointers(spec_part: Any) -> dict[str, str | None]:
+    """``procedure(func), pointer :: fcn`` -> ``{"fcn": None}``, the intent
+    the declaration states (``"IN"``, ...) or ``None``.
+
+    A dummy procedure *pointer* is not the procedure it is associated with
+    but the association: the body may pointer-assign it, and the actual
+    (a pointer too) is left associated with what the body chose (F2018
+    15.5.2.9). Only the declaration's own POINTER counts here."""
+    pointers: dict[str, str | None] = {}
+    if spec_part is None:
+        return pointers
+    for stmt in walk(spec_part, f03.Procedure_Declaration_Stmt):
+        _spec, attrs, decl_list = (list(stmt.children) + [None] * 3)[:3]
+        specs = list(getattr(attrs, "children", None) or ())
+        if not any(str(s.children[0]).upper() == "POINTER" for s in specs):
+            continue
+        intent = next(
+            (str(s.children[1]).upper() for s in specs if str(s.children[0]).upper() == "INTENT"),
+            None,
+        )
+        entities = getattr(decl_list, "children", None) or ([decl_list] if decl_list else [])
+        for entity in entities:
+            head = entity.children[0] if isinstance(entity, f03.Proc_Decl) else entity
+            if isinstance(head, f03.Name):
+                pointers[str(head).lower()] = intent
+    return pointers
+
+
+def _pointer_assigned(execution: Any, name: str) -> bool:
+    """Whether a statement of ``execution`` pointer-assigns (``name => p``)
+    or nullifies ``name`` itself (not a component of it)."""
+    for stmt in walk(execution or [], f03.Pointer_Assignment_Stmt):
+        target = stmt.children[0]
+        if isinstance(target, f03.Name) and str(target).lower() == name:
+            return True
+    for stmt in walk(execution or [], f03.Nullify_Stmt):
+        if any(
+            isinstance(item, f03.Name) and str(item).lower() == name
+            for item in getattr(stmt.children[1], "children", None) or [stmt.children[1]]
+        ):
+            return True
+    return False
+
+
 def apply_dimension_stmts(
     entities: dict[str, dict[str, Any]], shapes: dict[str, dict[str, Any]]
 ) -> None:
@@ -581,30 +672,98 @@ def opened_files(execution: Any, arg_names: list[str]) -> dict[str, str]:
     it has no output argument at all (``saveppm``); a path it opens
     ``STATUS='OLD'`` is a file that has to already hold something the caller
     did not write, which is not a value anything can draw.
+
+    A dummy the ``FILE=`` names whole -- bare, or under a TRIM, which changes
+    nothing about which file is meant -- is the path itself. One the
+    ``FILE=`` only *uses* (``trim(name)//'.dat'``, ``prefix//name``, or a
+    local the body first builds from it) is ``"built"``: the file lands at a
+    name nobody handing the dummy a value chooses, so neither side of a
+    comparison can be told where to look, and a drawn value would leave
+    files named by the draw wherever the reference ran. That reading wins
+    over ``"created"`` and loses to ``"existing"``.
     """
     if execution is None:
         return {}
     dummies = {name.lower() for name in arg_names}
+    made_from = _locals_built_from(execution, dummies)
     found: dict[str, str] = {}
     for stmt in walk(execution, f03.Open_Stmt):
         specifiers = stmt.children[1]
         named = None
+        built = False
         status = "unknown"
         for spec in specifiers.children if hasattr(specifiers, "children") else [specifiers]:
             keyword, value = spec.children
             key = str(keyword).upper() if keyword is not None else None
             if key == "FILE":
-                text = str(value).strip().lower()
-                named = text if text in dummies else None
+                named, built = _file_dummy(value, dummies, made_from)
             elif key == "STATUS":
                 status = str(value).strip().strip("'\"").lower()
         if named is None:
             continue
         if status == "old" or found.get(named) == "existing":
             found[named] = "existing"
+        elif built or found.get(named) == "built":
+            found[named] = "built"
         else:
             found.setdefault(named, "created")
     return found
+
+
+def _locals_built_from(execution: Any, dummies: set[str]) -> dict[str, str]:
+    """Local names the body assigns from a dummy's value, to that dummy:
+    ``fname = 'out_' // tag`` makes ``fname`` a name built from ``tag``, and
+    so does a further ``path = trim(fname)``. Substring assignments into a
+    name count as building it too."""
+    built: dict[str, str] = {}
+    changed = True
+    while changed:
+        changed = False
+        for assignment in walk(execution, f03.Assignment_Stmt):
+            target, _, expression = assignment.children
+            base = target
+            while base is not None and not isinstance(base, f03.Name):
+                base = next(iter(getattr(base, "children", None) or ()), None)
+            if base is None:
+                continue
+            written = str(base).lower()
+            if written in dummies or written in built:
+                continue
+            for name in walk(expression, f03.Name):
+                source = str(name).lower()
+                origin = source if source in dummies else built.get(source)
+                if origin is not None:
+                    built[written] = origin
+                    changed = True
+                    break
+    return built
+
+
+def _file_dummy(
+    value: Any, dummies: set[str], made_from: dict[str, str]
+) -> tuple[str | None, bool]:
+    """The dummy a ``FILE=`` specifier names, and whether the name is only
+    built from it: ``(name, False)`` for ``name`` or ``trim(name)``,
+    ``(name, True)`` for any other expression a dummy appears in -- or a
+    local built from one -- and ``(None, False)`` where none does."""
+    text = str(value).strip().lower()
+    if text in dummies:
+        return text, False
+    if isinstance(value, (f03.Intrinsic_Function_Reference, f03.Part_Ref)):
+        head, arguments = value.children
+        if str(head).lower() == "trim" and arguments is not None:
+            items = list(getattr(arguments, "children", None) or [arguments])
+            if len(items) == 1 and str(items[0]).strip().lower() in dummies:
+                return str(items[0]).strip().lower(), False
+    names = [str(name).lower() for name in walk(value, f03.Name)]
+    if not names and isinstance(value, f03.Name):
+        names = [text]
+    for name in names:
+        if name in dummies:
+            return name, True
+        if name in made_from:
+            return made_from[name], True
+    return None, False
 
 
 def file_units(execution: Any) -> list[str]:
@@ -637,6 +796,35 @@ def file_units(execution: Any) -> list[str]:
         if has_file and named is not None:
             found.add(named)
     return sorted(found)
+
+
+def output_writes(execution: Any, text_names: set[str]) -> bool:
+    """Whether this body writes a record to a unit: a PRINT, or a WRITE whose
+    unit is ``*``, a number or a variable that is not CHARACTER. A WRITE to a
+    CHARACTER variable (``write(line_num, '(i6)') line``) is an internal
+    write, a conversion that leaves no record anywhere, and does not count.
+
+    A subroutine of a stubbed module that does nothing else (CISM's
+    ``write_log``: its dummies all intent(in), its module's state only read)
+    still puts a line in the program's log, which is benchmark output."""
+    if execution is None:
+        return False
+    if any(True for _ in walk(execution, f03.Print_Stmt)):
+        return True
+    for stmt in walk(execution, f03.Write_Stmt):
+        specifiers = stmt.children[0]
+        for at, spec in enumerate(
+            specifiers.children if hasattr(specifiers, "children") else [specifiers]
+        ):
+            keyword, value = spec.children if hasattr(spec, "children") else (None, spec)
+            key = str(keyword).upper() if keyword is not None else None
+            if key == "UNIT" or (key is None and at == 0):
+                text = str(value).strip().lower()
+                name = re.match(r"[a-z_]\w*", text)
+                if name is None or name.group(0) not in text_names:
+                    return True
+                break
+    return False
 
 
 SHAPE_GUARD = re.compile(
@@ -1044,8 +1232,8 @@ def _record_of(
                 "dims": e["dims"],
                 "char_len": e["char_len"] or d["char_len_spec"],
                 "init_expr": e["init_expr"],
-                "save": "SAVE" in d["attrs"],
                 "line": d["line"],
+                "save": "SAVE" in d["attrs"],
             }
             ent_info[e["name"]] = info
             if info["parameter"]:
@@ -1137,6 +1325,7 @@ def _record_of(
         info["fortran_type"] = "PROCEDURE"
         info["dtype"] = "PROCEDURE"
     dummy_procedures = procedure_declarations(spec)
+    dummy_pointers = procedure_pointers(spec)
 
     paths = opened_files(execution, arg_names)
     args: list[dict[str, Any]] = []
@@ -1171,11 +1360,22 @@ def _record_of(
         # dtype because every consumer of the record already switches on
         # that field, and a name declared PROCEDURE is passed in and never
         # assigned -- which is intent(in), stated by the declaration itself.
+        # A dummy procedure POINTER is the exception: the body may
+        # pointer-assign it, and one that does (``fcn => poten_morse``) with
+        # no INTENT stated leaves the caller's pointer associated with its
+        # choice -- an output, INOUT as the other inferred writes are.
         if an in dummy_procedures:
             arg["procedure"] = True
             arg["interface"] = dummy_procedures[an]
             arg["dtype"] = "PROCEDURE"
             arg["intent"] = "IN"
+            if an in dummy_pointers:
+                arg["pointer"] = True
+                if dummy_pointers[an]:
+                    arg["intent"] = dummy_pointers[an]
+                elif _pointer_assigned(execution, an):
+                    arg["intent"] = "INOUT"
+                    arg["intent_inferred"] = "written"
         apply_intent_override(arg, name, (intent_overrides or {}).get(an))
         args.append(arg)
 
@@ -1186,13 +1386,15 @@ def _record_of(
         )
 
     result_dtype: str | None = None
-    result_kind: str | None = None
     result_dims: list[dict[str, Any]] | None = None
+    result_kind: str | None = None
+    result_char_len: str | None = None
     if is_function:
         if result_name in ent_info:
             result_dtype = ent_info[result_name]["dtype"]
-            result_kind = ent_info[result_name].get("kind")
             result_dims = ent_info[result_name].get("dims")
+            result_kind = ent_info[result_name].get("kind")
+            result_char_len = ent_info[result_name].get("char_len")
         elif prefix is not None:  # type in the prefix: `real(r8) function f(...)`
             for t in walk(prefix, f03.Intrinsic_Type_Spec):
                 k = None
@@ -1202,7 +1404,20 @@ def _record_of(
                 result_dtype = dtype_of(str(t.children[0]), k, scope_kinds)
                 result_kind = k
 
-    saved = _saved_names(spec, execution)
+    # A local keeps its value between calls where the scope SAVEs it: a
+    # ``save a, b`` statement names it, a bare ``save`` names every local,
+    # the ``save`` attribute, or an initializer (``integer :: n = 0`` is
+    # implicitly saved). ``k``, ``recon``, ``scon`` of a routine whose
+    # initialising call sets them are what its later calls read.
+    save_all = False
+    if spec is not None:
+        for sstmt in walk(spec, f03.Save_Stmt):
+            if sstmt.children[1] is None:
+                save_all = True
+            else:
+                for nm in walk(sstmt.children[1], f03.Name):
+                    if str(nm).lower() in ent_info:
+                        ent_info[str(nm).lower()]["save"] = True
     # The internal procedures' bodies too: a host's local they store to by
     # host association is changed by the host's call as surely as by its own
     # statements.
@@ -1216,6 +1431,14 @@ def _record_of(
         | {sub_name_of(f) for f in walk(sub, f03.Function_Subprogram)}
         | {n for n, i in ent_info.items() if not i.get("dims")}
     )
+    data_named: set[str] = set()
+    for part in sub.children:
+        if isinstance(part, (f03.Specification_Part, f03.Execution_Part)):
+            for objects in walk(part, f03.Data_Stmt_Object_List):
+                data_named.update(str(r.children[0]).lower() for r in walk(objects, f03.Part_Ref))
+                data_named.update(
+                    str(item).lower() for item in objects.children if isinstance(item, f03.Name)
+                )
     written, stored_through = _stored_names(
         [c for c in sub.children if not isinstance(c, f03.Specification_Part)], functions
     )
@@ -1223,8 +1446,8 @@ def _record_of(
         {
             "name": n,
             "dtype": i["dtype"],
-            # As spelled, beside the dtype: an INTEGER kind nothing resolved
-            # still types as ``int32``, and a kind inquiry has to tell.
+            # the KIND as spelled (``integer(kind=im) :: x``), None for the
+            # default: a bit intrinsic's width is the declared kind's
             "kind": i.get("kind"),
             "array_spec": i["array_spec"],
             "dims": i.get("dims"),
@@ -1234,13 +1457,17 @@ def _record_of(
             # ``real(r8) :: x = -2._r8``: the declaration's value, which the
             # prologue emits instead of its UB-guard zero.
             "init_expr": i.get("init_expr"),
-            # Whether the local keeps its value from one call to the next --
-            # a SAVE attribute or statement, or implied by an initializer or
-            # a DATA statement (F2018 8.5.16) -- and whether the body may
-            # change it. The two together are a local the translation has to
-            # keep between calls (FNP-D0014).
-            "save": bool(i.get("save") or i.get("init_expr") or n in saved or "" in saved),
+            # Whether the body may change it: a bound expression over a local
+            # that moves is read once, where the array comes into being.
             "written": n in written,
+            **(
+                {"saved": True, "allocatable": bool(i.get("allocatable"))}
+                if (save_all or i.get("save") or i.get("init_expr") is not None)
+                and not i.get("procedure")
+                else {}
+            ),
+            # Initialized by a DATA statement, which SAVEs it (F2018 8.6.7).
+            **({"data": True} if n in data_named else {}),
         }
         for n, i in ent_info.items()
         if n not in arg_names and n != result_name and not i["parameter"]
@@ -1323,6 +1550,15 @@ def _record_of(
         # line, or the store makes it a function local.
         state_written |= stored_through & module_state_names
         other_written |= stored_through & module_state_names
+        # So may module state passed to a function of this module: one that
+        # writes a dummy hands it back beside its result, and the reference
+        # rebinds the actual -- ``rr = rann(kk)``, ``n = int(1 + s*rann(kk))``
+        # with ``kk`` the module's. Uncounted, the rebinding made ``kk`` a
+        # local of the caller, unbound at its first read.
+        for ref in walk(exec_part, (f03.Part_Ref, f03.Function_Reference)):
+            if str(ref.children[0]).lower() in module_sub_names and ref.children[1] is not None:
+                state_written |= set(names_in(ref.children[1])) & module_state_names
+                other_written |= set(names_in(ref.children[1])) & module_state_names
         # reads in non-assignment contexts (if conditions, call arguments)
         state_read |= (used & module_state_names) - state_written
         # Overwritten: every occurrence is the target of a top-level
@@ -1332,8 +1568,55 @@ def _record_of(
         overwritten = sorted(
             name for name, count in occurrences.items() if top_level_assigned.get(name) == count
         )
+
+        # Set first: the first top-level statement that names it assigns it
+        # whole, from a right-hand side that does not read it -- the body
+        # sets it before any read of its own (``is1b = is1%beg`` ahead of the
+        # loops over is1b). A GOTO may jump over that assignment: nothing
+        # after one counts. An ASSOCIATE block is unconditional, so its
+        # statements are top level too, after its selectors (MARBL's ciso
+        # compute sets c14_lambda_inv_sec inside one, then reads it).
+        def top_level(statements: Any) -> Any:
+            for stmt in statements:
+                if isinstance(stmt, f03.Associate_Construct):
+                    for inner in stmt.children:
+                        if isinstance(inner, f03.Associate_Construct):
+                            yield from top_level([inner])
+                        elif not isinstance(inner, f03.End_Associate_Stmt):
+                            yield inner
+                else:
+                    yield stmt
+
+        # ``set_first_after``: the module procedures each such write follows
+        # (called, or referenced as functions, in the statements before it or
+        # on its right-hand side): only they can read the value the body found
+        # (CISM's glissade_velo_higher_solve calls scale_input, then sets vol0,
+        # then calls the load_vector_* that read it).
+        set_first: list[str] = []
+        set_first_after: dict[str, list[str]] = {}
+        mentioned: set[str] = set()
+        reached_before: set[str] = set()
+        for stmt in top_level(c for part in exec_part for c in part.children):
+            if walk(stmt, (f03.Goto_Stmt, f03.Computed_Goto_Stmt, f03.Arithmetic_If_Stmt)):
+                break
+            names = set(names_in(stmt)) & module_state_names
+            reached_here = {
+                str(node.children[0]).lower()
+                for node in walk(stmt, (f03.Call_Stmt, f03.Part_Ref, f03.Function_Reference))
+            } | set(names_in(stmt))
+            reached_here &= module_sub_names
+            if isinstance(stmt, f03.Assignment_Stmt) and isinstance(stmt.children[0], f03.Name):
+                target = str(stmt.children[0]).lower()
+                if target in names - mentioned and target not in set(names_in(stmt.children[2])):
+                    set_first.append(target)
+                    set_first_after[target] = sorted(reached_before | reached_here)
+            mentioned |= names
+            reached_before |= reached_here
+        set_first.sort()
     else:
         overwritten = []
+        set_first = []
+        set_first_after = {}
 
     folded = _fold_local_parameter_bounds(args, result_dims, local_parameters)
 
@@ -1363,10 +1646,27 @@ def _record_of(
         "prefixes": prefixes,
         "result": result_name if is_function else None,
         "result_dtype": result_dtype,
-        "result_kind": result_kind,
         "result_dims": result_dims,
+        # the result's KIND as spelled (``integer(kind=im) :: temper``), None
+        # for the default: a wrapper declares the result the original's way
+        "result_kind": result_kind,
+        # a CHARACTER result's length as declared (``character(len=256),
+        # dimension(100) :: cosp_simulator``), None for any other
+        "result_char_len": result_char_len,
         "line_span": list(node_span(sub)),
+        # The first line of the execution part, where a statement placed
+        # before it runs on entry (the recorder writes SAVEd locals there),
+        # and the last line of the specification part it must follow.
+        "exec_line": node_span(exec_part[0])[0] if exec_part else None,
+        "spec_end": max((node_span(s)[1] or 0 for s in spec), default=0) if spec else 0,
         "args": args,
+        # This scope's own USE statements (its specification part, not an
+        # internal procedure's): a name they bind is this scope's, whatever
+        # another scope of the module binds it to (RRTMG's taumol: each
+        # internal taugbN uses its own rrlw_kgNN's ``absa``).
+        "use_statements": [
+            str(u) for s in spec or () for u in s.children if isinstance(u, f03.Use_Stmt)
+        ],
         "folded_bounds": folded,
         "local_parameters": local_parameters,
         "locals": locals_,
@@ -1381,6 +1681,10 @@ def _record_of(
         "module_state_written": sorted(state_written),
         # Written unconditionally and never read here (see above).
         "module_state_overwritten": overwritten,
+        # Written at the top level before any read here (see above).
+        "module_state_set_first": set_first,
+        # ... and the module procedures reached before each such write.
+        "module_state_set_first_after": set_first_after,
         # ``{state: constant}`` for each state variable this body writes
         # exactly once, as ``state = constant`` at the top level of the body
         # (see ``_constant_write``), and never any other way.
@@ -1391,6 +1695,12 @@ def _record_of(
         },
         # Unit variables an OPEN here connects to a file (see ``file_units``).
         "file_units": file_units(exec_part),
+        # A record this body writes to a unit (see ``output_writes``).
+        "output_writes": output_writes(
+            exec_part,
+            {str(a["name"]).lower() for a in args if a.get("dtype") == "str"}
+            | {str(v["name"]).lower() for v in locals_ if v.get("dtype") == "str"},
+        ),
         # What this body's own checks say its dummies' shapes must be
         # (see ``shape_guards``).
         "shape_guards": shape_guards(exec_part, arg_names),
@@ -1399,11 +1709,35 @@ def _record_of(
     }
 
 
+BARE_MODULE_SUFFIX = "_mod"
+"""What a file of bare external subprograms is named as a unit: its stem
+plus this, see ``bare_module_name``."""
+
+
+def bare_module_name(path: Path) -> str:
+    """The synthetic module a file of bare external subprograms is read as.
+
+    A file whose program units are external subprograms -- no module, no
+    program; F77-style libraries, a preprocessed ``#include`` of type
+    macros above each routine -- has no name of its own in Fortran. The
+    frontend gives it one, ``<stem>_mod``, and records its subprograms as
+    the public procedures of that module: the recipe then translates it,
+    emits ``<stem>_mod_numpy.py``, resolves calls into it from other files
+    as companion calls, and the reference build compiles the file as it is
+    and reaches its procedures as the externals they are. The suffix keeps
+    the module apart from the procedure most such files define under their
+    own stem (``dcosti.f90`` defines ``dcosti``). The file itself is never
+    rewritten: the module is a view the frontend takes of it.
+    """
+    return f"{path.stem.lower().replace('_cpp', '')}{BARE_MODULE_SUFFIX}"
+
+
 def scopes_in(ast: Any, path: Path) -> list[tuple[str, str, Any]]:
     """``(name, kind, node)`` for every program unit a file defines, in source
     order: each ``module`` (kind ``module``), ``submodule`` (``submodule``)
     and ``program`` (``program``). A file of bare subprograms has none and
-    borrows its stem, kind ``file``, with the whole tree as its scope.
+    is one scope of kind ``file``, the whole tree, under the synthetic
+    module name ``bare_module_name`` gives it.
 
     One file, several units: the synthetic slicing corpus puts a module and
     the program that uses it in one file, and a test tree puts two modules
@@ -1422,7 +1756,7 @@ def scopes_in(ast: Any, path: Path) -> list[tuple[str, str, Any]]:
             name = str(stmts[0].children[1]).lower()
         out.append((name, "program", prog))
     if not out:
-        out.append((path.stem.lower().replace("_cpp", ""), "file", ast))
+        out.append((bare_module_name(path), "file", ast))
     return out
 
 
@@ -1432,8 +1766,9 @@ def _scope_of(ast: Any, path: Path, name: str | None = None) -> tuple[str, Any, 
     is named (a file with one module, which is nearly every file).
 
     Handles the three shapes this frontend meets: a module, a main program, and
-    a file of bare subprograms. The last two borrow the file stem for a name so
-    that every Unit still has a stable ``uid``.
+    a file of bare subprograms. The last two take their name from the file stem
+    (``bare_module_name`` for the bare file) so that every Unit still has a
+    stable ``uid``.
     """
     scopes = scopes_in(ast, path)
     chosen = scopes[0]
@@ -1580,6 +1915,67 @@ def _derived_types(
     return types
 
 
+def _type_bindings(mod_spec: Any, mod_name: str) -> dict[str, Any]:
+    """``{type_name: {"module", "extends", "bindings"}}`` for every derived
+    type with a CONTAINS part, and for every ``extends`` type without one.
+
+    A binding is what ``obj%name(...)`` means on an object of the type: a
+    *specific* binding names the module procedure that runs and which of
+    its dummies the object is passed as (``pass`` -- the first dummy unless
+    ``pass(name)`` says otherwise -- or ``nopass``); a *generic* binding
+    names the specific bindings the actuals choose between; a ``deferred``
+    binding names an abstract interface and no procedure at all, so a call
+    through it cannot be resolved without the dynamic type. The ``module``
+    is where the procedures live, which is what a caller in another module
+    needs in order to reach them; ``extends`` is the parent a binding may be
+    inherited from. Finalizers and operator generics are not calls anyone
+    spells and are left out.
+    """
+    table: dict[str, Any] = {}
+    if mod_spec is None:
+        return table
+    for td in walk(mod_spec, f03.Derived_Type_Def):
+        head = td.children[0]
+        tname = str(head.children[1]).lower()
+        parent = None
+        for spec in walk(head, f03.Type_Attr_Spec):
+            if str(spec.children[0]).upper() == "EXTENDS":
+                parent = str(spec.children[1]).lower()
+        bindings: dict[str, Any] = {}
+        for part in walk(td, f03.Type_Bound_Procedure_Part):
+            for statement in part.children:
+                if isinstance(statement, f03.Specific_Binding):
+                    interface_name, attrs, _, binding, procedure = statement.children
+                    entry: dict[str, Any] = {
+                        "procedure": str(procedure or binding).lower(),
+                        "nopass": False,
+                        "pass": None,
+                    }
+                    for attr in walk(attrs, (f03.Binding_Attr, f03.Binding_PASS_Arg_Name)):
+                        spelled = str(attr).upper()
+                        if spelled == "NOPASS":
+                            entry["nopass"] = True
+                        elif spelled == "DEFERRED":
+                            entry["deferred"] = True
+                        elif spelled.startswith("PASS"):
+                            entry["pass"] = str(attr.children[1]).lower()
+                    if interface_name is not None:
+                        entry["deferred"] = True
+                        entry["interface"] = str(interface_name).lower()
+                        entry.pop("procedure")
+                    bindings[str(binding).lower()] = entry
+                elif isinstance(statement, f03.Generic_Binding):
+                    generic = statement.children[1]
+                    if not isinstance(generic, f03.Name):
+                        continue  # ``assignment(=)`` / ``operator(+)``
+                    bindings[str(generic).lower()] = {
+                        "generic": [str(n).lower() for n in walk(statement.children[2], f03.Name)]
+                    }
+        if bindings or parent:
+            table[tname] = {"module": mod_name, "extends": parent, "bindings": bindings}
+    return table
+
+
 def _public_types(mod_spec: Any, is_public: Callable[[str], bool]) -> list[str]:
     """The derived types the module exports, by name.
 
@@ -1643,12 +2039,44 @@ def _interfaces(
             for st in walk(ib, f03.Interface_Stmt)
         ):
             continue
+        abstract = any(
+            str(st.children[0]).upper() == "ABSTRACT" for st in walk(ib, f03.Interface_Stmt)
+        )
         for body in walk(ib, (f03.Subroutine_Body, f03.Function_Body)):
             record = extract_subprogram(body, kind_map, state_names, sub_names)
+            if not abstract:
+                _bind_c(body, record)
             # The module's own declaration first; a subprogram's is not
             # allowed to redefine what the module already said.
             interfaces.setdefault(record["name"], record)
     return interfaces
+
+
+_BIND_C = re.compile(r"\bBIND\s*\(\s*C\s*(?:,\s*NAME\s*=\s*(['\"])(.*?)\1\s*)?\)", re.I)
+
+
+def _bind_c(body: Any, record: dict[str, Any]) -> None:
+    """``record["bind_c"]``: the binding label of an interface body declared
+    ``BIND(C)`` -- a C routine's symbol (``NAME=``, else the lowercase name,
+    F2018 18.10.2) -- and ``value: True`` on each dummy with the VALUE
+    attribute. Such a procedure has no Fortran body anywhere: what a call
+    means is the interface alone."""
+    stmt = next(iter(walk(body, (f03.Subroutine_Stmt, f03.Function_Stmt))), None)
+    match = _BIND_C.search(str(stmt)) if stmt is not None else None
+    if match is None:
+        return
+    record["bind_c"] = match.group(2).strip() if match.group(2) else str(record["name"]).lower()
+    valued: set[str] = set()
+    for decl in walk(body, f03.Type_Declaration_Stmt):
+        attrs = decl.children[1]
+        if attrs is None or not any(str(a).upper() == "VALUE" for a in attrs.children):
+            continue
+        valued |= {str(e.children[0]).lower() for e in walk(decl.children[2], f03.Entity_Decl)}
+    for stmt in walk(body, f03.Value_Stmt):
+        valued |= {str(n).lower() for n in walk(stmt, f03.Name)}
+    for argument in record.get("args") or ():
+        if str(argument["name"]).lower() in valued:
+            argument["value"] = True
 
 
 def _generics(mod_spec: Any) -> dict[str, list[str]]:
@@ -1703,6 +2131,7 @@ def extract(
     intent_overrides: dict[str, Any] | None = None,
     buffer_out_arrays: str = "unsizable",
     scope: str | None = None,
+    external_intents: dict[str, list[tuple[str, str]]] | None = None,
 ) -> dict[str, Any]:
     """Full interface record for one program unit of a Fortran source file:
     ``_extract`` below, cached on the file's content digest and every
@@ -1720,6 +2149,7 @@ def extract(
         json.dumps(intent_overrides or {}, sort_keys=True, default=str),
         buffer_out_arrays,
         scope,
+        json.dumps(external_intents or {}, sort_keys=True),
     )
     record = _RECORDS.get(key)
     if record is None:
@@ -1729,6 +2159,7 @@ def extract(
             intent_overrides=intent_overrides,
             buffer_out_arrays=buffer_out_arrays,
             scope=scope,
+            external_intents=external_intents,
         )
     return record
 
@@ -1740,6 +2171,7 @@ def _extract(
     intent_overrides: dict[str, Any] | None = None,
     buffer_out_arrays: str = "unsizable",
     scope: str | None = None,
+    external_intents: dict[str, list[tuple[str, str]]] | None = None,
 ) -> dict[str, Any]:
     """Full interface record for one program unit of a Fortran source file:
     the module, submodule or program called ``scope``, or the file's first
@@ -1755,6 +2187,13 @@ def _extract(
     dummy arguments the source declares no intent for. Subprograms this file
     does not define are ignored -- one table may cover a whole source tree --
     but an argument a named subprogram does not have is an error.
+
+    ``external_intents`` maps procedures this file reaches by use association
+    to their dummies as ``(name, intent)`` pairs, in position order, as the
+    sibling's own record has them. A dummy of this file handed whole to one
+    of their OUT/INOUT dummies is written, and one handed only to their IN
+    dummies is read -- the rule a callee of this file settles already. A
+    subprogram of this file of the same name wins.
     """
     ast = parse(path)
     overrides = normalize_overrides(intent_overrides)
@@ -1787,6 +2226,9 @@ def _extract(
                     # a module array before reading it has to know which
                     # (ELM's ``elm_varsur`` arrays are pointers).
                     "pointer": "POINTER" in d["attrs"],
+                    # An allocatable scalar or array starts unallocated; an
+                    # explicit-shape one is static storage from the start.
+                    "allocatable": "ALLOCATABLE" in d["attrs"],
                 }
                 # The length a module CHARACTER variable is fitted to, as a
                 # subprogram's own is (FNP-D0021); only CHARACTER carries one.
@@ -1810,8 +2252,9 @@ def _extract(
                 record["name"] = added
                 module_state.append(record)
 
-    kind_map = resolve_kind_map(module_parameters)
-    for k, v in kind_aliases_from_use(ast, kind_dtypes).items():
+    use_aliases = kind_aliases_from_use(ast, kind_dtypes)
+    kind_map = resolve_kind_map(module_parameters, {**kind_dtypes, **use_aliases})
+    for k, v in use_aliases.items():
         kind_map.setdefault(k, v)
     # A bare ``use kinds_mod`` names nothing, so the alias pass above sees no
     # local name to bind: every public entity of that module is visible here
@@ -1824,7 +2267,7 @@ def _extract(
 
     state_names = {s["name"] for s in module_state}
     visible = state_names | {p["name"] for p in module_parameters}
-    allocated_bounds = _module_allocate_bounds(sub_scope, state_names, visible)
+    allocated_bounds, allocate_conflicts = _module_allocate_bounds(sub_scope, state_names, visible)
 
     # Accessibility. A common convention is a bare `private` up top and an
     # explicit public list -- and a wrapper that `use`s a private symbol does
@@ -1879,8 +2322,10 @@ def _extract(
     # in the second, whether its callers' actuals were written or only read.
     for _ in range(2):
         _infer_write_only_intents(subs, subprograms)
-        _infer_read_only_intents(subs, subprograms, sub_names, set(state_names))
+        _infer_read_only_intents(subs, subprograms, sub_names, set(state_names), external_intents)
     _infer_domains(subs, subprograms)
+    _infer_character_literals(subs, subprograms)
+    _infer_handed_paths(subs, subprograms)
     # After the inference, not before: an intent this pass just gave a
     # dummy is one this rule has to see.
     _mark_buffer_out_arrays(subprograms, every=buffer_out_arrays == "all")
@@ -1908,8 +2353,14 @@ def _extract(
         for specific in specifics
     }
     for record in subprograms:
-        record["public"] = is_public(record["name"])
-        if not record["public"] and record["name"] in via:
+        # An internal procedure -- one under a subprogram's own CONTAINS --
+        # is reachable from its host and from nowhere else: USE cannot name
+        # it, so it is never part of the module's interface, however the
+        # module's default access reads. Marking RRTMG's ``taugb1..16``
+        # public put them on the oracle's ``use ... only:`` line, which
+        # gfortran refuses, and the whole module lost its reference.
+        record["public"] = is_public(record["name"]) and not record.get("host")
+        if not record["public"] and record["name"] in via and not record.get("host"):
             record["public"] = True
             record["public_via"] = via[record["name"]]
 
@@ -1995,9 +2446,10 @@ def _extract(
     return {
         "source_file": str(path),
         "module": mod_name,
-        # A file of bare subprograms borrows its stem for a name; consumers
-        # that emit `use <module>` need to know the name is borrowed. A
-        # submodule is a module scope, reached through its parent's name.
+        # A file of bare subprograms is named as a synthetic module
+        # (``bare_module_name``); consumers that emit `use <module>` need to
+        # know the name is the frontend's and the procedures are externals.
+        # A submodule is a module scope, reached through its parent's name.
         "is_module": isinstance(sub_scope, f03.Module) or parent is not None,
         **({"submodule_of": parent} if parent else {}),
         "kind_map": kind_map,
@@ -2010,8 +2462,31 @@ def _extract(
         # does not carry. Module-wide because the ALLOCATE is usually in the
         # init routine and the references are everywhere else.
         "module_allocate_bounds": allocated_bounds,
+        "module_allocate_conflicts": allocate_conflicts,
         "public": sorted(set(public_names)),
+        # The other half of accessibility: a bare ``private`` up top, and the
+        # names a ``private ::`` line or attribute keeps in. An adapter that
+        # would ``use`` a module variable has to know whether it can.
+        "default_private": default_private,
+        "private": sorted(set(private_names)),
         "types": _derived_types(mod_spec, kind_map, scope=sub_scope, visible=visible | imported),
+        # What ``obj%binding(...)`` means on each type: the procedure behind
+        # a specific binding and the dummy the object is passed as, the
+        # specifics behind a generic one, the parent a binding may be
+        # inherited from (``_type_bindings``). Kept beside ``types`` rather
+        # than inside it so a reader that walks a type's components sees
+        # components only.
+        "type_bindings": _type_bindings(mod_spec, mod_name),
+        # Types whose components are private (a ``private`` statement inside
+        # the type): ``obj%comp`` compiles only inside the defining module,
+        # so no adapter written outside it can set or read one.
+        "private_component_types": sorted(
+            str(walk(td, f03.Derived_Type_Stmt)[0].children[1]).lower()
+            for td in walk(mod_spec, f03.Derived_Type_Def)
+            if walk(td, f03.Private_Components_Stmt)
+        )
+        if mod_spec is not None
+        else [],
         # Which of those types the module exports. A reference wrapper that
         # spells a derived-type dummy component by component has to ``use``
         # the type, and ``type, public :: t`` is an attribute of the type
@@ -2158,32 +2633,6 @@ def emit_name(record: dict[str, Any]) -> str:
     and this is the smallest one that keeps every call resolvable.
     """
     return str(record.get("emit_name") or record["name"])
-
-
-def _saved_names(spec: Any, execution: Any) -> set[str]:
-    """The names a SAVE statement or a DATA statement of this scope names.
-
-    ``""`` stands for a bare ``SAVE``, which saves every local. A DATA object
-    is saved by being initialized (F2018 8.6.7): the array of an element or
-    an implied-DO, not the implied-DO's own index.
-    """
-    saved: set[str] = set()
-    for statement in walk(spec, f03.Save_Stmt) if spec is not None else []:
-        entities = statement.children[1]
-        if entities is None:
-            saved.add("")
-        else:
-            saved.update(str(n).lower() for n in walk(entities, f03.Name))
-    for part in (spec, execution):
-        for data in walk(part, f03.Data_Stmt) if part is not None else []:
-            for objects in walk(data, f03.Data_Stmt_Object_List):
-                saved.update(str(r.children[0]).lower() for r in walk(objects, f03.Part_Ref))
-                saved.update(
-                    str(item).lower()
-                    for item in getattr(objects, "children", ())
-                    if isinstance(item, f03.Name)
-                )
-    return saved
 
 
 def _stored_names(parts: list[Any], functions: set[str]) -> tuple[set[str], set[str]]:
@@ -2393,6 +2842,161 @@ def _infer_domains(subs: list[Any], records: list[dict[str, Any]]) -> None:
             integer_ins[str(subject).lower()]["domain"] = [low, high]
 
 
+_PATH_STRENGTH = {"created": 1, "built": 2, "existing": 3}
+"""How a path kind combines with another reading of the same dummy: what a
+value handed on has to satisfy is the most demanding of its uses."""
+
+
+def _infer_handed_paths(subs: list[Any], records: list[dict[str, Any]]) -> None:
+    """A character dummy a body hands whole to a sibling that opens a file
+    by it is a path of the sibling's kind.
+
+    ``opened_files`` reads one body. A writer that takes ``filename`` and
+    calls ``save_it(filename)`` names no OPEN itself, and a draw for it
+    would still put a file named by the draw wherever the reference ran.
+    So the kind propagates up the calls in this file: an actual that is a
+    bare character dummy of the caller takes the callee dummy's ``path``
+    (``existing`` over ``built`` over ``created`` where the callers of one
+    dummy disagree), to a fixed point.
+    """
+    by_name = {sub_name_of(s): s for s in subs}
+    changed = True
+    while changed:
+        changed = False
+        kinds = {
+            str(record["name"]).lower(): [
+                (str(a["name"]).lower(), a.get("path")) for a in record.get("args") or []
+            ]
+            for record in records
+        }
+        for record in records:
+            node = by_name.get(record["name"])
+            if node is None:
+                continue
+            characters = {
+                a["name"].lower(): a
+                for a in record["args"]
+                if a.get("dtype") == "str" and not a.get("dims")
+            }
+            if not characters:
+                continue
+            for call in walk(node, f03.Call_Stmt):
+                head = call.children[0]
+                while head is not None and not isinstance(head, f03.Name):
+                    head = next(iter(getattr(head, "children", None) or ()), None)
+                dummies = kinds.get(str(head).lower()) if head is not None else None
+                if not dummies:
+                    continue
+                arguments = call.children[1]
+                items = (
+                    list(arguments.children)
+                    if arguments is not None and type(arguments).__name__.endswith("_List")
+                    else ([arguments] if arguments is not None else [])
+                )
+                for position, item in enumerate(items):
+                    if isinstance(item, f03.Actual_Arg_Spec):
+                        keyword = str(item.children[0]).lower()
+                        kind = next((k for d, k in dummies if d == keyword), None)
+                        item = item.children[1]
+                    else:
+                        kind = dummies[position][1] if position < len(dummies) else None
+                    if kind is None or not isinstance(item, f03.Name):
+                        continue
+                    handed = characters.get(str(item).lower())
+                    if handed is None:
+                        continue
+                    if _PATH_STRENGTH.get(kind, 0) > _PATH_STRENGTH.get(handed.get("path"), 0):
+                        handed["path"] = kind
+                        changed = True
+
+
+def _character_subject(node: Any) -> str | None:
+    """The dummy a character selector names: ``which`` or ``trim(which)``.
+
+    ``select case (trim(sym_group))`` is how a routine that dispatches on a
+    name spells it (Duo's symmetry initializer, ARPACK's ``which``), and
+    TRIM changes nothing about which values match under Fortran's own
+    blank-padded equality.
+    """
+    if isinstance(node, f03.Name):
+        return str(node).lower()
+    if isinstance(node, (f03.Intrinsic_Function_Reference, f03.Part_Ref)):
+        head, arguments = node.children
+        if str(head).lower() == "trim" and arguments is not None:
+            items = list(getattr(arguments, "children", None) or [arguments])
+            if len(items) == 1 and isinstance(items[0], f03.Name):
+                return str(items[0]).lower()
+    return None
+
+
+def _character_literal(node: Any) -> str | None:
+    """The text of a character literal, quotes and kind prefix removed."""
+    if not isinstance(node, f03.Char_Literal_Constant):
+        return None
+    text = str(node.children[0])
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        quote = text[0]
+        return text[1:-1].replace(quote * 2, quote)
+    return None
+
+
+def _infer_character_literals(subs: list[Any], records: list[dict[str, Any]]) -> None:
+    """The literals a character IN scalar dummy is compared against.
+
+    A routine that takes a name -- a mode, a functional, a symmetry group --
+    does its work only on the spellings its body lists: ``select case
+    (trim(which))`` with ``case ('LM', 'SM')``, or ``if (which == 'LM')``.
+    A draw from a random alphabet reaches only the default arm, which is
+    a message or a stop, and compares nothing of the routine. The
+    selectors and the compared literals are recorded as ``literals`` on
+    the dummy, so a harness can draw from them (and from one spelling that
+    matches none, which is the default arm's own case). Every literal the
+    body compares the dummy against, whatever the construct; the set is
+    what the source says the dummy means.
+    """
+    by_name = {sub_name_of(s): s for s in subs}
+    for record in records:
+        node = by_name.get(record["name"])
+        if node is None:
+            continue
+        character_ins = {
+            argument["name"].lower(): argument
+            for argument in record["args"]
+            if argument.get("intent") == "IN"
+            and not argument.get("dims")
+            and argument.get("dtype") == "str"
+        }
+        if not character_ins:
+            continue
+        found: dict[str, set[str]] = {}
+        for construct in walk(node, f03.Case_Construct):
+            select = construct.children[0]
+            subject = select.children[0] if isinstance(select, f03.Select_Case_Stmt) else None
+            dummy = _character_subject(subject)
+            if dummy is None or dummy not in character_ins:
+                continue
+            for case_stmt in walk(construct, f03.Case_Stmt):
+                chosen = case_stmt.children[0]
+                selector = getattr(chosen, "children", (None,))[0]
+                if selector is None:
+                    continue
+                for item in getattr(selector, "children", None) or [selector]:
+                    literal = _character_literal(item)
+                    if literal is not None:
+                        found.setdefault(dummy, set()).add(literal)
+        for comparison in walk(node, f03.Level_4_Expr):
+            left, operator, right = comparison.children
+            if str(operator).strip().lower() not in ("==", ".eq.", "/=", ".ne."):
+                continue
+            for side, other in ((left, right), (right, left)):
+                dummy = _character_subject(side)
+                literal = _character_literal(other)
+                if dummy is not None and dummy in character_ins and literal is not None:
+                    found.setdefault(dummy, set()).add(literal)
+        for dummy, literals in found.items():
+            character_ins[dummy]["literals"] = sorted(literals)
+
+
 def _infer_write_only_intents(subs: list[Any], records: list[dict[str, Any]]) -> None:
     """Give an un-INTENTed F77 dummy the intent its use says it has.
 
@@ -2424,7 +3028,10 @@ def _infer_write_only_intents(subs: list[Any], records: list[dict[str, Any]]) ->
             for argument in record["args"]
             if argument["intent"] == "UNKNOWN"
             and not argument.get("optional")
-            and _intent_inferable(argument.get("dtype"))
+            and (
+                _intent_inferable(argument.get("dtype"))
+                or (argument.get("dtype") == "str" and not argument.get("dims"))
+            )
         ]
         node = by_name.get(record["name"])
         if not candidates or node is None:
@@ -2439,6 +3046,10 @@ def _infer_write_only_intents(subs: list[Any], records: list[dict[str, Any]]) ->
         assigned: dict[str, int] = {}
         partial: set[str] = set()  # arrays some write leaves partly unwritten
         dims_of = {a["name"]: a.get("dims") or [] for a in candidates}
+        # A character scalar is written whole by a bare-name assignment or
+        # by an internal WRITE that takes it as the unit (NJOY's ``a10``
+        # formats a number into ``hx``): Fortran pads the record with
+        # blanks. A substring assignment leaves the rest to the caller.
         characters = {a["name"] for a in candidates if a.get("dtype") == "str"}
 
         def base_of(node: Any) -> str | None:
@@ -2478,24 +3089,25 @@ def _infer_write_only_intents(subs: list[Any], records: list[dict[str, Any]]) ->
                 if written_name is None:
                     continue
                 assigned[written_name] = assigned.get(written_name, 0) + 1
-                if isinstance(target, f03.Data_Ref) or (
-                    isinstance(target, f03.Part_Ref) and not dims_of.get(written_name)
-                ):
-                    # A component of a structure, a substring of a string:
-                    # the rest of it is still the caller's.
-                    partial.add(written_name)
+                if written_name in characters:
+                    if not isinstance(target, f03.Name):
+                        partial.add(written_name)
                 elif written_name in dims_of and not _writes_whole_array(
                     target, dims_of[written_name]
                 ):
                     partial.add(written_name)
-            for write in walk(exec_part, f03.Write_Stmt):
-                # ``write (s, '(i0)') n`` assigns the internal unit, whole --
-                # a CHARACTER one; an integer unit is a unit number.
-                unit = _internal_unit(write)
-                if unit is not None:
-                    unit = stored(_unit_of(write))
-                if unit is not None and unit in characters:
-                    assigned[unit] = assigned.get(unit, 0) + 1
+            if characters:
+                for write in walk(exec_part, f03.Write_Stmt):
+                    controls = write.children[0]
+                    first = next(iter(getattr(controls, "children", None) or ()), None)
+                    if first is None or not getattr(first, "children", None):
+                        continue
+                    key, unit = first.children
+                    if key is not None and str(key).upper() != "UNIT":
+                        continue
+                    if isinstance(unit, f03.Name) and str(unit).lower() in characters:
+                        written_name = str(unit).lower()
+                        assigned[written_name] = assigned.get(written_name, 0) + 1
             for call in walk(exec_part, f03.Call_Stmt):
                 callee = base_of(call.children[0])
                 dummies = intents_of.get(callee or "")
@@ -2912,6 +3524,7 @@ def _infer_read_only_intents(
     records: list[dict[str, Any]],
     sub_names: set[str],
     state_names: set[str] | None = None,
+    external_intents: dict[str, list[tuple[str, str]]] | None = None,
 ) -> None:
     """Give a dummy the body never changes the intent its use says it has.
 
@@ -2944,12 +3557,22 @@ def _infer_read_only_intents(
     host dummy an internal procedure writes is written. Repeated to a
     fixpoint, because a callee's inferred intent is what settles its
     caller's.
+
+    ``external_intents`` are the use-associated procedures' dummies, read
+    the same way: NJOY's ``intrf(e, gfx, ...)`` hands ``gfx`` to endf's
+    ``terp1`` as its written ``y`` (INOUT here) and ``e``, ``int`` and
+    elements of ``a`` to dummies terp1 only reads (IN here). Left UNKNOWN,
+    the translation returned nothing and every caller lost the width. Only
+    this pass reads them, not ``_infer_write_only_intents``: a scalar handed
+    to a sibling's OUT is written where the call happens and the caller's
+    elsewhere, which is INOUT, not the OUT a write-only reading of one
+    conditional call would give.
     """
     by_name = {sub_name_of(s): s for s in subs}
     changed = True
     while changed:
         changed = False
-        callee_intents = _callee_intents(records)
+        callee_intents = {**(external_intents or {}), **_callee_intents(records)}
         for record in records:
             candidates = [
                 argument
@@ -3147,14 +3770,65 @@ def _host_closure(
             rec["host_writes"] = sorted(written[id(rec)])
 
 
+POINTER_TARGETS_DISAGREE = "pointer-assigned to components"
+"""How a module pointer's conflict begins when its module associates it with
+components allocated over different lower bounds (``_pointer_component_bounds``):
+its bounds are the run's, which a reader looks up (``_f_state_lb``)."""
+
 CONFLICTING_BOUNDS = "conflicting"
 """A module allocatable allocated with lower bounds that do not agree, or
 with one no other subprogram can evaluate. A reference to it cannot be
 shifted statically, and saying so is the only honest answer."""
 
 
-def _module_allocate_bounds(scope: Any, state_names: set[str], visible: set[str]) -> dict[str, Any]:
-    """Module state -> the bounds its ALLOCATE gave it, module-wide.
+def _free_names(node: Any) -> set[str]:
+    """The names an expression reads, component names left out.
+
+    ``idwbuff(1) % beg`` reads ``idwbuff``; ``beg`` is a component of its
+    element and no name in any scope. A ``Data_Ref`` therefore contributes
+    only its head.
+    """
+    if isinstance(node, f03.Name):
+        return {str(node).lower()}
+    if isinstance(node, f03.Data_Ref):
+        return _free_names(node.children[0])
+    found: set[str] = set()
+    for child in getattr(node, "children", ()) or ():
+        found |= _free_names(child)
+    return found
+
+
+def _subprogram_scopes(scope: Any) -> dict[int, tuple[set[str], bool]]:
+    """ALLOCATE node id -> (names local to the allocating subprogram, whether
+    a subprogram-level USE without ONLY makes every other name opaque).
+
+    An inner subprogram is walked after its host, so a nested allocation
+    ends up with the inner scope's names.
+    """
+    scopes: dict[int, tuple[set[str], bool]] = {}
+    for sub in walk(scope, (f03.Subroutine_Subprogram, f03.Function_Subprogram)):
+        local: set[str] = set()
+        opaque = False
+        for statement in walk(sub, (f03.Subroutine_Stmt, f03.Function_Stmt)):
+            local |= {str(n).lower() for n in walk(statement, f03.Name)}
+        for entity in walk(sub, f03.Entity_Decl):
+            local.add(str(entity.children[0]).lower())
+        for use in walk(sub, f03.Use_Stmt):
+            only = use.children[4] if len(use.children) > 4 else None
+            if only is None:
+                opaque = True
+            else:
+                local |= {str(n).lower() for n in walk(only, f03.Name)}
+        for allocation in walk(sub, f03.Allocation):
+            scopes[id(allocation)] = (local, opaque)
+    return scopes
+
+
+def _module_allocate_bounds(
+    scope: Any, state_names: set[str], visible: set[str]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Module state -> the bounds its ALLOCATE gave it, module-wide, and
+    name -> why two ALLOCATEs left it conflicting.
 
     ``allocate(x(ntot, 0:nspec))`` sets a lower bound the declaration does
     not carry, and the ALLOCATE is typically in an init routine while the
@@ -3162,35 +3836,392 @@ def _module_allocate_bounds(scope: Any, state_names: set[str], visible: set[str]
     blanket one-based shift and lands a slot off.
 
     A bound is usable only if every subprogram can evaluate it: a literal,
-    or a name visible module-wide. A local of the allocating subprogram, an
-    expression, or two ALLOCATEs that disagree leave the name marked
-    conflicting, and a reference to it refuses rather than shifting wrongly.
+    a name visible module-wide, or an expression over such names
+    (``-1 - buff_size`` with ``buff_size`` module state is the shift every
+    reader can spell). A bound that reads a local or dummy of the
+    allocating subprogram, or a name a subprogram-level USE brought in,
+    cannot be; nor can two ALLOCATEs whose lower bounds disagree. Either
+    leaves the name marked conflicting, and a reference to it refuses
+    rather than shifting wrongly -- naming the two sites when there are
+    two.
     """
     found: dict[str, Any] = {}
-    for allocation in walk(scope, f03.Allocation):
-        target, shape = allocation.children[0], allocation.children[1]
-        if not isinstance(target, f03.Name):
+    sites: dict[str, tuple[list[str], int | None]] = {}
+    conflicts: dict[str, str] = {}
+    scopes = _subprogram_scopes(scope)
+    allocations, redefiners = _state_redefiners(scope, state_names)
+    for statement in walk(scope, f03.Allocate_Stmt):
+        line = node_span(statement)[0]
+        for allocation in walk(statement, f03.Allocation):
+            _record_allocation(
+                allocation, line, state_names, visible, scopes, found, sites, conflicts
+            )
+    # After every ALLOCATE is in: a name two of them already leave
+    # conflicting keeps that reason.
+    for statement in walk(scope, f03.Allocate_Stmt):
+        line = node_span(statement)[0]
+        for allocation in walk(statement, f03.Allocation):
+            _record_redefined_bounds(allocation, line, allocations, redefiners, found, conflicts)
+    _pointer_component_bounds(scope, state_names, visible, scopes, found, conflicts)
+    return found, conflicts
+
+
+def _pointer_component_bounds(
+    scope: Any,
+    state_names: set[str],
+    visible: set[str],
+    scopes: dict[int, tuple[set[str], bool]],
+    found: dict[str, Any],
+    conflicts: dict[str, str],
+) -> None:
+    """A module pointer associated with a whole component of a record of the
+    module has that component's bounds (F2018 10.2.2.3: a pointer assigned
+    without a bounds-spec takes the target's lower bounds).
+
+    WAVEWATCH III's data modules allocate per grid, ``allocate
+    (wadats(imod)%cg(0:nk+1, 0:nsea))``, and point the module's working
+    names at the grid in use, ``cg => wadats(imod)%cg``. The module
+    ALLOCATEs no ``cg`` itself, so every reader (``w3iope``'s ``cg(ik,
+    is(1))``) took it from one and read a slot off. The bounds are taken
+    when every pointer assignment of the name in the module targets a whole
+    component (``=> null()`` aside) and every ALLOCATE of those components
+    of the same variable (``wadats``'s ``cg``) in the module gives the same
+    lower bounds, read as ``_record_allocation`` reads a module
+    allocatable's; components allocated over different lower bounds leave
+    the pointer conflicting (a reference refuses). A pointer the module
+    ALLOCATEs itself keeps that ALLOCATE's."""
+
+    def lowers(bounds: Any) -> Any:
+        return [d["lb"] for d in bounds] if isinstance(bounds, list) else bounds
+
+    components: dict[str, Any] = {}
+    for statement in walk(scope, f03.Allocate_Stmt):
+        line = node_span(statement)[0]
+        for allocation in walk(statement, f03.Allocation):
+            target = allocation.children[0]
+            if not isinstance(target, f03.Data_Ref) or not isinstance(
+                target.children[-1], f03.Name
+            ):
+                continue
+            component = str(target.children[-1]).lower()
+            one: dict[str, Any] = {}
+            _record_allocation(
+                allocation, line, {component}, visible, scopes, one, {}, {}, name=component
+            )
+            key = f"{_assigned_head(target)}%{component}"
+            bounds = one.get(component, "ones")
+            if lowers(components.get(key, bounds)) != lowers(bounds):
+                bounds = CONFLICTING_BOUNDS
+            components[key] = bounds
+    if not components:
+        return
+    targets: dict[str, list[str | None]] = {}
+    for statement in walk(scope, f03.Pointer_Assignment_Stmt):
+        pointer, _, target = statement.children
+        if not isinstance(pointer, f03.Name) or str(pointer).lower() not in state_names:
             continue
-        name = str(target).lower()
-        if name not in state_names:
+        if isinstance(target, f03.Intrinsic_Function_Reference) and str(target).lower() == "null()":
             continue
-        bounds: list[dict[str, str]] = []
-        rebased = False
-        unusable = False
-        for spec in walk(shape, f03.Allocate_Shape_Spec):
-            low, high = spec.children
-            text = "1" if low is None else str(low).split("_")[0]
-            if text != "1":
-                rebased = True
-                if not re.fullmatch(r"-?\d+", text) and text.lower() not in visible:
-                    unusable = True
-            bounds.append({"lb": text, "ub": str(high)})
-        if not rebased:
-            continue
-        previous = found.get(name)
-        disagrees = previous is not None and (
-            previous == CONFLICTING_BOUNDS
-            or [d["lb"] for d in previous] != [d["lb"] for d in bounds]
+        whole = isinstance(target, f03.Data_Ref) and isinstance(target.children[-1], f03.Name)
+        targets.setdefault(str(pointer).lower(), []).append(
+            f"{_assigned_head(target)}%{str(target.children[-1]).lower()}" if whole else None
         )
-        found[name] = CONFLICTING_BOUNDS if unusable or disagrees else bounds
-    return found
+    for name, named in targets.items():
+        paths = [c for c in named if c is not None]
+        if name in found or len(paths) != len(named) or any(c not in components for c in paths):
+            continue
+        bounds = [components[c] for c in paths]
+        if any(b == CONFLICTING_BOUNDS or lowers(b) != lowers(bounds[0]) for b in bounds):
+            found[name] = CONFLICTING_BOUNDS
+            conflicts.setdefault(
+                name,
+                f"{POINTER_TARGETS_DISAGREE} {', '.join(sorted(set(paths)))}, allocated "
+                "with lower bounds that do not agree",
+            )
+        elif bounds[0] != "ones":
+            found[name] = bounds[0]
+
+
+def _assigned_head(target: Any) -> str | None:
+    """The variable an assignment's left side defines: ``is1%beg``,
+    ``tab(j)``, ``a(i)%b`` all define (part of) their first name."""
+    while isinstance(target, (f03.Data_Ref, f03.Part_Ref)):
+        target = target.children[0]
+    return str(target).lower() if isinstance(target, f03.Name) else None
+
+
+def _state_redefiners(
+    scope: Any, state_names: set[str]
+) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
+    """Module array -> subprogram -> the line of its last ALLOCATE of it,
+    and module variable -> subprogram -> the line of its last assignment
+    that defines it (a local or dummy of the same name is another entity).
+    An inner subprogram's statements count for its host as well."""
+    allocations: dict[str, dict[str, int]] = {}
+    redefiners: dict[str, dict[str, int]] = {}
+    for sub in walk(scope, (f03.Subroutine_Subprogram, f03.Function_Subprogram)):
+        head = next(iter(walk(sub, (f03.Subroutine_Stmt, f03.Function_Stmt))), None)
+        if head is None:
+            continue
+        name = str(head.children[1]).lower()
+        local = {str(n).lower() for n in walk(head, f03.Name)} - {name}
+        for entity in walk(sub, f03.Entity_Decl):
+            local.add(str(entity.children[0]).lower())
+        for statement in walk(sub, f03.Allocate_Stmt):
+            at = node_span(statement)[0] or 0
+            for allocation in walk(statement, f03.Allocation):
+                target = allocation.children[0]
+                if isinstance(target, f03.Name):
+                    held = allocations.setdefault(str(target).lower(), {})
+                    held[name] = max(held.get(name, 0), at)
+        for assignment in walk(sub, f03.Assignment_Stmt):
+            defined = _assigned_head(assignment.children[0])
+            if defined in state_names and defined not in local:
+                at = node_span(assignment)[0] or 0
+                held = redefiners.setdefault(defined, {})
+                held[name] = max(held.get(name, 0), at)
+    return allocations, redefiners
+
+
+def _record_redefined_bounds(
+    allocation: Any,
+    line: int | None,
+    allocations: dict[str, dict[str, int]],
+    redefiners: dict[str, dict[str, int]],
+    found: dict[str, Any],
+    conflicts: dict[str, str],
+) -> None:
+    """A lower bound over module state a procedure redefines after the
+    array's ALLOCATE is the value the ALLOCATE saw (F2018 9.7.1.2:
+    redefining an entity of a bound expression afterwards does not change
+    the bounds). MFC's m_weno allocates ``d_cbL_x(..., is1_weno%beg +
+    weno_polyn:...)`` in its init routine and ``s_weno`` reassigns
+    ``is1_weno``: re-evaluated at the reference, the bound reads the new
+    ``beg``. No reader can spell it, so the name is left to the run
+    (conflicting): the module that allocates it keeps the bounds beside
+    it, a companion's reference refuses. A procedure that allocates the
+    array again after its last assignment of the entity (an init routine
+    setting ``buff_size`` and then allocating the grid over it) keeps the
+    two in step and does not count."""
+    target, shape = allocation.children[0], allocation.children[1]
+    if not isinstance(target, f03.Name):
+        return
+    name = str(target).lower()
+    if name not in found or found[name] == CONFLICTING_BOUNDS:
+        return
+    allocated = allocations.get(name) or {}
+    for spec in walk(shape, f03.Allocate_Shape_Spec):
+        low = spec.children[0]
+        if low is None:
+            continue
+        for read in sorted(_free_names(low)):
+            others = sorted(
+                sub
+                for sub, last in (redefiners.get(read) or {}).items()
+                if allocated.get(sub, 0) <= last
+            )
+            if others:
+                found[name] = CONFLICTING_BOUNDS
+                conflicts.setdefault(
+                    name,
+                    f"allocated with lower bound {low} at line {line}, which reads {read}, "
+                    f"and {', '.join(others)} redefines {read} without allocating {name} "
+                    "again: the bounds are the ones the ALLOCATE evaluated",
+                )
+                return
+
+
+def _depth_split(text: str, sep: str) -> list[str]:
+    """``text`` split at ``sep`` outside parentheses."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts]
+
+
+_ALLOCATE_TEXT = re.compile(r"^\s*(?:\d+\s+)?(?:if\s*\(.*\)\s*)?allocate\s*\((.*)\)\s*$", re.I)
+
+
+def user_allocate_bounds(
+    record: dict[str, Any], path: Path, root: Path, visible: set[str]
+) -> dict[str, Any]:
+    """``record`` with the lower bounds another module of the tree gives the
+    module's allocatables: those it declares and never ALLOCATEs itself.
+
+    MFC's m_riemann_state declares ``flux_src_rsx_vf(:,:,:,:)`` and
+    m_riemann_solvers, which uses it, allocates it ``(-1:m, -1:n, -1:p,
+    eqn_idx%adv%beg:sys_size)``: the bounds are that ALLOCATE's wherever it
+    runs, and a reader here subscripting it from one lands off. A bound is
+    taken when every name in its lower bounds is ``visible`` module-wide
+    here and is not declared by the allocating file itself (its own
+    variable, a dummy, a local: a different entity under the same name);
+    otherwise, or when two allocating files disagree, the name is left
+    conflicting and a reference to it refuses. The module's own ALLOCATE
+    (``module_allocate_bounds`` already) wins over any of theirs."""
+    from recast.fortran.tree import source_text, sources
+
+    module = str(record.get("module") or "").lower()
+    own = dict(record.get("module_allocate_bounds") or {})
+    wanted = {
+        str(s["name"]).lower()
+        for s in record.get("module_state") or ()
+        if (s.get("allocatable") or s.get("pointer")) and str(s["name"]).lower() not in own
+    }
+    if not module or not wanted:
+        return record
+    uses = re.compile(
+        rf"^\s*use\s*(?:,\s*non_intrinsic\s*)?(?:::)?\s*{re.escape(module)}\b", re.I | re.M
+    )
+    found: dict[str, Any] = {}
+    conflicts = dict(record.get("module_allocate_conflicts") or {})
+    at: dict[str, str] = {}
+    for other in sources(root):
+        if other.resolve() == path.resolve():
+            continue
+        text = source_text(other)
+        if not uses.search(text) or "allocate" not in text.lower():
+            continue
+        # joined statements, comments off
+        joined: list[str] = []
+        for line in text.splitlines():
+            code = re.sub(r"!.*$", "", line) if "'" not in line and '"' not in line else line
+            if joined and joined[-1].rstrip().endswith("&"):
+                joined[-1] = joined[-1].rstrip()[:-1] + " " + code.strip().lstrip("&")
+            else:
+                joined.append(code)
+        declared = {
+            n.lower()
+            for statement in joined
+            if "::" in statement and not re.match(r"^\s*use\b", statement, re.I)
+            for n in re.findall(r"[A-Za-z_]\w*", statement.split("::", 1)[1])
+        }
+        for statement in joined:
+            match = _ALLOCATE_TEXT.match(statement)
+            if not match:
+                continue
+            for item in _depth_split(match.group(1), ","):
+                head = re.match(r"^(\w+)\s*\((.*)\)$", item, re.S)
+                if not head or head.group(1).lower() not in wanted:
+                    continue
+                depth = 0
+                for ch in head.group(2):
+                    depth += {"(": 1, ")": -1}.get(ch, 0)
+                    if depth < 0:
+                        break
+                if depth < 0:
+                    # ``mom_sp(i)%sf(lo:m)``: a component of an element,
+                    # not the array's own ALLOCATE
+                    continue
+                name = head.group(1).lower()
+                bounds = []
+                for spec in _depth_split(head.group(2), ","):
+                    pieces = _depth_split(spec, ":")
+                    low, high = (pieces[0], pieces[1]) if len(pieces) == 2 else ("1", pieces[0])
+                    low = re.sub(r"^(-?\s*\d+)_\w+$", r"\1", low)
+                    bounds.append({"lb": low, "ub": high})
+                if all(d["lb"] == "1" for d in bounds):
+                    continue
+                site = f"{other.name}"
+                names = {
+                    n.lower()
+                    for d in bounds
+                    for n in re.findall(r"(?<![%\w])[A-Za-z_]\w*", d["lb"])
+                }
+                if any(n in declared or n not in visible for n in names):
+                    conflicts.setdefault(
+                        name,
+                        f"allocated in {site} with lower bounds "
+                        f"({', '.join(d['lb'] for d in bounds)}), which read a name this "
+                        "module does not see as the same entity",
+                    )
+                    found[name] = CONFLICTING_BOUNDS
+                    continue
+                previous = found.get(name)
+                if previous is not None and (
+                    previous == CONFLICTING_BOUNDS
+                    or [d["lb"] for d in previous] != [d["lb"] for d in bounds]
+                ):
+                    if previous != CONFLICTING_BOUNDS:
+                        conflicts.setdefault(
+                            name,
+                            f"allocated with lower bounds ({', '.join(d['lb'] for d in previous)}) "
+                            f"in {at[name]} and ({', '.join(d['lb'] for d in bounds)}) in {site}",
+                        )
+                    found[name] = CONFLICTING_BOUNDS
+                    continue
+                found[name] = bounds
+                at.setdefault(name, site)
+    if not found:
+        return record
+    return {
+        **record,
+        "module_allocate_bounds": {**found, **own},
+        "module_allocate_conflicts": conflicts,
+    }
+
+
+def _record_allocation(
+    allocation: Any,
+    line: int | None,
+    state_names: set[str],
+    visible: set[str],
+    scopes: dict[int, tuple[set[str], bool]],
+    found: dict[str, Any],
+    sites: dict[str, tuple[list[str], int | None]],
+    conflicts: dict[str, str],
+    name: str | None = None,
+) -> None:
+    """One ``x(lb:ub, ...)`` of an ALLOCATE into the module-wide record
+    (``name``: a component's, recorded under its name)."""
+    target, shape = allocation.children[0], allocation.children[1]
+    if name is None:
+        if not isinstance(target, f03.Name):
+            return
+        name = str(target).lower()
+    if name not in state_names:
+        return
+    local, opaque = scopes.get(id(allocation), (set(), False))
+    bounds: list[dict[str, str]] = []
+    rebased = False
+    unusable = False
+    for spec in walk(shape, f03.Allocate_Shape_Spec):
+        low, high = spec.children
+        # A kind suffix comes off an integer literal (``0_i8``) and off
+        # nothing else: a name has underscores of its own.
+        text = "1" if low is None else re.sub(r"^(-?\s*\d+)_\w+$", r"\1", str(low))
+        if text != "1":
+            rebased = True
+            if not re.fullmatch(r"-?\s*\d+", text):
+                names = _free_names(low)
+                if any(n in local for n in names) or (
+                    opaque and any(n not in visible for n in names)
+                ):
+                    unusable = True
+        bounds.append({"lb": text, "ub": str(high)})
+    if not rebased:
+        return
+    lowers = [d["lb"] for d in bounds]
+    previous = found.get(name)
+    disagrees = previous is not None and (
+        previous == CONFLICTING_BOUNDS or [d["lb"] for d in previous] != lowers
+    )
+    if disagrees and name not in conflicts and name in sites:
+        first, at = sites[name]
+        conflicts[name] = (
+            f"allocated with lower bounds ({', '.join(first)}) at line {at} "
+            f"and ({', '.join(lowers)}) at line {line}"
+        )
+    elif unusable and name not in conflicts:
+        conflicts[name] = (
+            f"allocated with lower bounds ({', '.join(lowers)}) at line {line}, "
+            "which read a name only the allocating subprogram can see"
+        )
+    found[name] = CONFLICTING_BOUNDS if unusable or disagrees else bounds
+    sites.setdefault(name, (lowers, line))

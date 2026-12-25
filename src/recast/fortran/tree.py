@@ -170,6 +170,38 @@ def parameter_names(files: list[Path], kind_assumptions: dict[str, str] | None =
     return names
 
 
+_PARAMETER_DTYPES: dict[tuple[Path, tuple[tuple[str, str], ...]], dict[str, str]] = {}
+
+
+def parameter_dtypes(
+    files: list[Path], kind_assumptions: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Name -> dtype for every ``parameter`` these modules declare, by the
+    engine's own interface record under ``kind_assumptions``; cached per
+    file and assumption table. A later file's answer does not overwrite an
+    earlier one's -- two modules declaring one name is the tree's problem,
+    and the first is what ``parameter_names``' set would also have held."""
+    from recast.fortran import interface
+
+    kinds = tuple(sorted((k.lower(), v) for k, v in (kind_assumptions or {}).items()))
+    dtypes: dict[str, str] = {}
+    for path in files:
+        key = (path, kinds)
+        if key not in _PARAMETER_DTYPES:
+            try:
+                record = interface.extract(path, kind_assumptions=dict(kinds))
+                _PARAMETER_DTYPES[key] = {
+                    str(p["name"]).lower(): str(p["dtype"])
+                    for p in record.get("module_parameters", ())
+                    if p.get("dtype")
+                }
+            except Exception:  # an unparsable file declares nothing we can read
+                _PARAMETER_DTYPES[key] = {}
+        for name, dtype in _PARAMETER_DTYPES[key].items():
+            dtypes.setdefault(name, dtype)
+    return dtypes
+
+
 def integer_parameters(
     names: list[str],
     root: Path,

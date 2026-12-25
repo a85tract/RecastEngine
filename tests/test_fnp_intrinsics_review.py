@@ -66,7 +66,7 @@ def test_an_unresolved_integer_kind_is_read_from_its_spelling(tmp_path: Path) ->
     1099511627776, 9223372036854775807, 64, 8 and 63."""
     module, text, deferred = translate(tmp_path, UNRESOLVED)
     assert not deferred, deferred
-    assert "_f_ishft(a, I_40, 64)" in text
+    assert "_f_ishft(a, I_40, bits=64)" in text
     assert module.wide(np.int64(1)) == (2**40, 2**63 - 1, 64, 8, 63)
     assert module.wide(1) == (2**40, 2**63 - 1, 64, 8, 63)
 
@@ -212,7 +212,7 @@ def test_floor_and_ceiling_of_an_array_keep_their_kind(tmp_path: Path) -> None:
     module, text, deferred = translate(tmp_path, ROUNDING)
     assert not deferred
     assert "_f_vfloor(x, 8)" in text and "_f_vceil(x, 8)" in text
-    assert "g = math.floor(x[0])" in text
+    assert "g = _f_floor(x[0], 8)" in text
     f, c, f4, g, h = module.rounding(np.array([3.0e10 + 0.5, -3.0e10 - 0.5]))
     assert list(f) == [30000000000, -30000000001]
     assert list(c) == [30000000001, -30000000000]
@@ -246,7 +246,7 @@ def test_a_mapped_intrinsic_of_a_zero_size_array_is_empty(tmp_path: Path) -> Non
     set". Non-empty, the values are as before."""
     module, text, deferred = translate(tmp_path, EMPTY)
     assert not deferred
-    assert "_f_ecall(math.tan, a)" in text
+    assert "_f_vtan(a)" in text
     t, m, s = module.mapped(0, np.zeros(0), np.zeros(0, dtype=np.int32))
     assert t.size == m.size == s.size == 0
     t, m, s = module.mapped(2, np.array([0.5, 1.0]), np.array([7, -(2**30)], dtype=np.int32))

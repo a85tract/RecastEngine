@@ -35,10 +35,15 @@ from typing import Any
 
 from recast.fortran._parse import f03, walk
 from recast.fortran.frontend import INTRINSIC_MODULES
-from recast.fortran.interface import CONFLICTING_BOUNDS, emit_name
+from recast.fortran.interface import CONFLICTING_BOUNDS, emit_name, names_in
 from recast.fortran.intrinsics import STANDARD_FUNCTIONS
 from recast.fortran.rwset import captured, kept_from_entry
-from recast.fortran.semantics import F77_SPECIFIC_TO_GENERIC, Semantics, Unanalyzable
+from recast.fortran.semantics import (
+    F77_SPECIFIC_TO_GENERIC,
+    Designator,
+    Semantics,
+    Unanalyzable,
+)
 from recast.transform.numpy.names import USE_STATEMENT, Names
 from recast.transform.numpy.vocabulary import (
     ARITH_OPS,
@@ -55,7 +60,7 @@ from recast.transform.profiles import Profile
 from recast.transform.rules import NoRule, indexing
 from recast.transform.rules.indexing import Kind
 
-DERIVED_TYPE = re.compile(r"UNKNOWN\(TYPE\((\w+)\)\)", re.IGNORECASE)
+DERIVED_TYPE = re.compile(r"UNKNOWN\((?:TYPE|CLASS)\((\w+)\)\)", re.IGNORECASE)
 """A dummy or module variable of derived type, as the frontend spells its dtype."""
 
 EXTENT = re.compile(r"(?:SIZE|UBOUND)\(\s*(\w+)\s*(?:,\s*((?:dim\s*=\s*)?\d+)\s*)?\)", re.I)
@@ -63,8 +68,31 @@ EXTENT = re.compile(r"(?:SIZE|UBOUND)\(\s*(\w+)\s*(?:,\s*((?:dim\s*=\s*)?\d+)\s*
 
 DIM_KEYWORD = re.compile(r"dim\s*=\s*", re.I)
 
+RUN_ORIGIN = "@run:"
+"""Prefix of an axis origin that is already Python, read at run time: a
+component's lower bound from its object (``_component_dims``). No Fortran
+bound text starts with it."""
+
+COMPONENT_BOUND = re.compile(
+    r"([A-Za-z_]\w*)\s*(?:\(\s*(\d+)\s*\))?((?:\s*%\s*[A-Za-z_]\w*)+)",
+)
+"""A component chain inside a declared bound: ``bounds%begp``,
+``idwbuff(1)%beg`` (an element of an array of derived type), ``eqn_idx%stress%end``."""
+
+BOUND_INTRINSICS = frozenset(
+    {"abs", "ceiling", "dim", "floor", "iabs", "int", "mod", "modulo", "nint", "sign"}
+)
+"""The integer-valued elemental intrinsics a declared bound may call besides
+MAX and MIN (``dimension(nint(kOBL_depth))``): spelled through the scalar
+table, as the body spells them."""
+
+ELEMENT_BOUND = re.compile(r"([A-Za-z_]\w*)\s*\(\s*(\d+)\s*\)")
+"""An element of a rank-1 array by a literal subscript inside a bound:
+dft-d3's ``allocate(drij(-rep_v(3):rep_v(3), ...))``."""
+
 BOUND_TOKENS = re.compile(
-    rf"{EXTENT.pattern}|[A-Za-z_]\w*\s*%\s*[A-Za-z_]\w*|[A-Za-z_]\w*|\d+|[()+\-*/, ]",
+    rf"{EXTENT.pattern}|{COMPONENT_BOUND.pattern}|{ELEMENT_BOUND.pattern}|[A-Za-z_]\w*|\d+"
+    r"|[()+\-*/, ]",
     re.I,
 )
 """What a declared bound is allowed to be made of. Bound texts are simple by
@@ -84,8 +112,11 @@ layer could not answer a question the rule needed answered."""
 CONSTANT_FOLDED = frozenset(
     {
         "acos",
+        "acosh",
         "asin",
+        "asinh",
         "atan",
+        "atanh",
         "cos",
         "cosh",
         "exp",
@@ -105,6 +136,12 @@ Correctly rounded there, and therefore matching neither libgfortran nor glibc
 at run time -- ``gamma(1.8)`` differs from both. Only consulted under a profile
 that says the reference compiler does this.
 """
+
+COMPLEX_LIBM = frozenset({"sin", "cos", "exp", "log", "sqrt"})
+"""Intrinsics of a complex argument that gfortran computes by libm's complex
+routine (``csin``, ``ccos``, ``cexp``, ``clog``, ``csqrt``), as NumPy's complex
+ufuncs do: spelled ``np.<name>`` whatever the rank. The real scalar spelling
+(``math.sin``) silently drops the imaginary part."""
 
 KIND_CONVERSIONS = frozenset(
     {
@@ -127,9 +164,50 @@ imaginary part -- so its kind is third. Every other member's kind is second,
 and a ``kind=`` keyword drops the tail whichever member it is.
 """
 
-BIT_INTRINSICS = frozenset({"iand", "ior", "ieor", "ishft"})
-"""Bit operations whose result depends on the operand's width, which the
-emitter passes (``Expressions._bit_arguments``)."""
+BINARY128_INTRINSICS = frozenset(
+    {
+        "acos",
+        "asin",
+        "atan",
+        "atan2",
+        "cos",
+        "cosh",
+        "erf",
+        "erfc",
+        "exp",
+        "gamma",
+        "log",
+        "log10",
+        "log_gamma",
+        "sin",
+        "sinh",
+        "sqrt",
+        "tan",
+        "tanh",
+    }
+)
+"""Intrinsics of a real(16) argument: computed by the gfortran runtime's own
+routines (libquadmath), through the runtime's shim (``_fq_fn``), never at
+double precision."""
+
+BINARY128_PRESERVING = frozenset({"abs", "max", "min", "sign", "mod"})
+"""Intrinsics whose result has their operands' kind: real(16) in, real(16) out."""
+
+BINARY32_INTRINSICS = BINARY128_INTRINSICS - {"sqrt"}
+"""Intrinsics of real(4) arguments that gfortran computes by a libm call
+(``expf``, ``logf``, ... and, in a loop it vectorizes, glibc's libmvec):
+through the runtime's gfortran-compiled shim (``_f4_fn``), never NumPy's
+float32 ufuncs, which carry their own SIMD code (measured: ``np.exp`` differs
+from ``expf`` on 766 of 2000 operands, ``np.sin`` on 333, ``np.tanh`` 677)."""
+
+BINARY32_PRESERVING = frozenset(
+    {"abs", "max", "min", "sign", "mod", "modulo", "sqrt", "aint", "anint", "dim"}
+)
+"""Intrinsics whose real(4) result is exact or correctly rounded from real(4)
+operands (SQRT is IEEE's), so a binary64 evaluation rounded once to binary32
+is the Fortran's value (53 >= 2*24 + 2: double rounding is innocuous)."""
+
+REAL_KINDS = frozenset({"float32", "float64", "float128"})
 
 MAPPED_OVER_ARRAYS = frozenset(
     {"acos", "asin", "atan", "atan2", "cosh", "dim", "gamma", "mod", "sinh", "tan"}
@@ -142,13 +220,10 @@ others without an array spelling either take arrays as they are (``np.imag``,
 or are character and inquiry functions a substring or a whole array reaches
 with scalar meaning."""
 
+
 INTEGER_CONVERSIONS = frozenset({"int", "nint", "floor", "ceiling"})
 """Conversions whose KIND decides the result's *range*, not its precision,
 so dropping it changes the number (``_integer_conversion``)."""
-
-KIND_BYTES = {"int32": 4, "int64": 8, "float32": 4, "float64": 8}
-"""A resolved kind's dtype -> the kind number gfortran gives it: its width in
-bytes, whichever type the kind parameter was written for."""
 
 _INTEGER_KIND_DTYPES = {4: "int32", 8: "int64"}
 """The INTEGER kinds a dtype here spells. gfortran has 1, 2 and 16 as well,
@@ -172,8 +247,12 @@ INQUIRY_DTYPES = frozenset(
 """The dtypes a kind inquiry is answered for: every kind the frontend
 resolves a declaration to."""
 
+
 _NUMERIC = frozenset({"int32", "int64", "float32", "float64"})
+
+
 _REAL = frozenset({"float32", "float64"})
+
 
 KIND_INQUIRIES: dict[str, frozenset[str]] = {
     "kind": INQUIRY_DTYPES,
@@ -198,15 +277,28 @@ NON_NEGATIVE_INQUIRIES = frozenset({"count", "index", "len", "len_trim", "scan",
 """Intrinsics whose answer is never below zero: a section's stop edge that is
 one of them cannot count from the end of the axis."""
 
+
+KIND_BYTES = {"int32": 4, "int64": 8, "float32": 4, "float64": 8}
+"""A resolved kind's dtype -> the kind number gfortran gives it: its width in
+bytes, whichever type the kind parameter was written for."""
+
 MAX_EXPANDED_POWER = 16
 """Beyond this, expanding ``x**n`` to multiplications stops being worth reading
 and starts being a place for a transcription error. Refused instead."""
 
-FOLDED_REAL_EXPONENTS = frozenset({2})
+SPEC_INTRINSIC_CALL = re.compile(
+    r"\b(count|sum|product|maxval|minval|any|all|len_trim|index|scan|verify)\s*\(", re.IGNORECASE
+)
+"""Intrinsics a declared bound may call over the dummies that the token path
+does not spell (a specification expression; F2008 7.1.11)."""
+
+FOLDED_REAL_EXPONENTS = frozenset({-1, 1, 2})
 """Whole-number *real* exponents the reference compiler folds into
-multiplication rather than a ``pow`` call. Only 2: GCC folds ``pow(x, 2.0)``
-unconditionally, because ``x*x`` is what the call must return, and expands the
-others only under ``-funsafe-math-optimizations``."""
+multiplication rather than a ``pow`` call: -1, 1 and 2. GCC folds ``pow(x,
+2.0)`` to ``x*x``, ``pow(x, -1.0)`` to ``1/x`` and ``pow(x, 1.0)`` to ``x``
+unconditionally (the exponents ``n`` with ``-1 <= n <= 2``, because that is
+what the call must return; COSP2's dsd: ``(D*1E-6)**(-1._wp)``), and expands
+the others only under ``-funsafe-math-optimizations``."""
 
 
 _LEADING_NAME = re.compile(r"^[\s(+-]*([A-Za-z_]\w*)")
@@ -233,6 +325,48 @@ def _without_kind(name: str, arguments: list[str]) -> list[str]:
     if name == "cmplx" and len(arguments) == 3:
         return arguments[:2]
     return arguments
+
+
+REDUCTION_DUMMIES: dict[str, tuple[str, ...]] = {
+    "all": ("mask", "dim"),
+    "any": ("mask", "dim"),
+    "count": ("mask", "dim", "kind"),
+    "maxval": ("array", "dim", "mask"),
+    "minval": ("array", "dim", "mask"),
+    "product": ("array", "dim", "mask"),
+    "size": ("array", "dim", "kind"),
+    "sum": ("array", "dim", "mask"),
+    "ubound": ("array", "dim", "kind"),
+}
+"""The dummy names of each reduction, in positional order, as the standard
+spells them -- what a keyword actual names. ``dot_product`` and ``matmul``
+take no keyword anyone writes and are left as they come."""
+
+
+_KEYWORD = re.compile(r"^([a-z_]\w*)=(?!=)")
+"""A rendered ``keyword=value`` actual argument: the frontend spells the
+keyword lower-case, and no rendered expression begins ``name=``."""
+
+
+def _split_keywords(
+    arguments: list[str], dummies: tuple[str, ...]
+) -> tuple[list[str], dict[str, str]]:
+    """Rendered actuals as ``(positional, {dummy: value})``.
+
+    Only the dummies named are read as keywords; any other ``x=`` prefix is
+    refused rather than passed through as Python it would not be.
+    """
+    positional: list[str] = []
+    keyword: dict[str, str] = {}
+    for argument in arguments:
+        found = _KEYWORD.match(argument)
+        if found is None:
+            positional.append(argument)
+        elif found.group(1) in dummies:
+            keyword[found.group(1)] = argument[found.end() :]
+        else:
+            raise NoRule(f"keyword argument {found.group(1)}= this intrinsic does not take")
+    return positional, keyword
 
 
 class UnknownReference(NoRule):
@@ -271,15 +405,68 @@ def function_outputs(record: dict[str, Any]) -> list[dict[str, Any]]:
     reference to it is only translatable as the whole of an assignment,
     where the statement layer unpacks that tuple (``Statements._call``).
     Every OUT/INOUT dummy is in the tuple, optional ones included, so the
-    unpacking is the subroutine's. Empty for a function whose only
-    OUT/INOUT dummies are optional: those are dropped from the call and it
-    stays a plain expression, as it always was.
+    unpacking is the subroutine's.
+
+    A function with an optional intent(out) dummy returns the tuple too:
+    CCPP's ``ccp_is_instantiated(this, errcode, errmsg)`` sets both under
+    ``present()``, its signature takes their ``want_<name>`` sentinels, and
+    a translation that returned the result alone handed the caller neither
+    (``1 value(s) returned, 3 expected`` in situ). A reference that supplies
+    none of them takes the result alone (``supplies_outputs``) and stays an
+    expression. Empty for a function whose only OUT/INOUT dummies are
+    optional INOUT: those are dropped from the call, as they always were.
     """
     outputs = [a for a in record.get("args") or () if a.get("intent") in ("OUT", "INOUT")]
-    if record.get("kind") != "function" or not any(not a.get("optional") for a in outputs):
+    if record.get("kind") != "function" or not any(
+        not a.get("optional") or a.get("intent") == "OUT" for a in outputs
+    ):
         return []
     return outputs
 
+
+def supplies_outputs(record: dict[str, Any], supplied: set[str]) -> bool:
+    """Whether a reference that supplies the dummies ``supplied`` (lower-case
+    names) has an OUT/INOUT one to carry back: a mandatory one always, an
+    optional one when its actual is there. ``False`` means the reference is
+    the function's result alone -- the first slot of its tuple."""
+    return any(
+        not a.get("optional") or a["name"].lower() in supplied for a in function_outputs(record)
+    )
+
+
+def supplied_dummies(record: dict[str, Any], items: list[Any], skip: int | None = None) -> set[str]:
+    """The dummies of ``record`` a reference's actuals ``items`` bind (by
+    keyword, or in order around the passed-object position ``skip``)."""
+    names = [str(a["name"]).lower() for a in record.get("args") or ()]
+    open_slots = [at for at in range(len(names)) if at != skip]
+    supplied: set[str] = set()
+    position = 0
+    for item in items:
+        if isinstance(item, (f03.Actual_Arg_Spec, f03.Component_Spec)):
+            supplied.add(str(item.children[0]).lower())
+        elif position < len(open_slots):
+            supplied.add(names[open_slots[position]])
+            position += 1
+    return supplied
+
+
+BIT_WIDTH_INTRINSICS = frozenset({"iand", "ior", "ieor", "ishft"})
+# Inquiries about the numeric model of their argument's kind, not its value.
+MODEL_INQUIRIES = frozenset(
+    {
+        "epsilon",
+        "tiny",
+        "huge",
+        "digits",
+        "maxexponent",
+        "minexponent",
+        "precision",
+        "range",
+        "radix",
+    }
+)
+"""Bit intrinsics whose result lives in the operand's KIND: emitted with the
+declared width (``bits=``) where a declaration gives one."""
 
 REAL_ARGUMENT_INTRINSICS = frozenset(
     {
@@ -404,6 +591,13 @@ class Expressions:
     """Component names that are type-bound procedures: ``obj%method(args)``
     is a call, where every other subscripted component is an array."""
 
+    dispatch: dict[str, str] = field(default_factory=dict)
+    """Type-bound calls on ``class(...)`` objects resolved to the declared
+    type's implementation, ``obj%method -> module.procedure (...)``: the
+    choice a static translation makes where the dynamic type could have
+    picked an extension's, recorded so the gate's verdict can be read
+    against it."""
+
     handles: set[str] = field(default_factory=set)
     """Emitted names whose value is an opaque handle, not a number.
 
@@ -467,10 +661,48 @@ class Expressions:
     """
 
     statement_functions: frozenset[str] = frozenset()
+    hoisted: dict[int, str] = field(default_factory=dict)
+    """``id(function reference)`` -> the temporary the statement layer
+    evaluated it into (``Statements._hoist_function_outputs``)."""
     allocated_bounds: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     """Array -> the bounds its ``allocate`` gave it, when they are not the
     declared ones. Owned by the statement layer, which is where allocation is
     seen; read here so a subscript shifts by the bound in force."""
+
+    allocate_conflicts: dict[str, str] = field(default_factory=dict)
+    """Array -> why its module-wide ALLOCATE record is conflicting: the two
+    sites whose lower bounds disagree, or the one whose bound reads a name
+    only the allocating subprogram can see. Spelled into the refusal."""
+
+    run_bounded_pointers: dict[str, tuple[str, int]] = field(default_factory=dict)
+    """Module pointer -> (``module.name``, rank) where its module associates it
+    with components allocated over different lower bounds: subscripted over
+    the run's bounds (``_f_state_lb``)."""
+
+    pointer_conflicts: dict[str, str] = field(default_factory=dict)
+    """Local pointer -> why the targets it is associated with leave its lower
+    bounds unsettled (``Statements._pointer_target_bounds``): a reference to
+    it refuses rather than subscripting from one."""
+
+    lane: tuple[str, str, str] | None = None
+    """``(index, low, high)`` of the enclosing DO loop the compiler reported
+    vectorized (``Statements.vectorized_lines``), else ``None``."""
+
+    lane_variant: frozenset[str] = frozenset()
+    """The names that change inside the vectorized loop of ``lane``: its index
+    and whatever its body assigns or passes to a CALL. An intrinsic whose
+    operands name none of them is loop-invariant, and GCC's invariant motion
+    computes it once, before the loop, by libm's scalar routine."""
+
+    vector_statement: bool | None = None
+    """Whether the statement being rendered is one the compiler reported
+    vectorized; ``None`` where no report was given (an array intrinsic then
+    takes the vectorized loop, a scalar one libm's routine)."""
+
+    sincos_operands: frozenset[int] = frozenset()
+    """``id`` of the operand nodes of the scalar SIN and COS references that
+    GCC's sincos pass makes one ``sincosf`` call (``sincos_pairs``); set per
+    subprogram where a vectorization report says the build optimized."""
 
     elemental: bool = False
     """Whether the enclosing subprogram is ELEMENTAL.
@@ -487,12 +719,41 @@ class Expressions:
 
     def render(self, node: Any) -> str:
         """One expression, as Python source text."""
+        if id(node) in self.hoisted:
+            # A function reference the statement layer already evaluated
+            # into a temporary, OUT/INOUT dummies carried back beside it.
+            return self.hoisted[id(node)]
         if isinstance(node, f03.Name):
-            return self.names.symbol(str(node))
-        if isinstance(node, (f03.Real_Literal_Constant, f03.Int_Literal_Constant)):
+            symbol = self.names.symbol(str(node))
+            if self._binary128_constant(node):
+                # a module constant of kind 16 (a constants file's ``_FQuad``)
+                # as the binary128 value the arithmetic around it takes
+                return f"_fq({symbol})"
+            return symbol
+        if (
+            isinstance(node, f03.Real_Literal_Constant)
+            and self.semantics.declared_dtype(node) == "float128"
+        ):
+            # ``0.1_ark``: read in binary128, not through a double
+            return f"_fq_lit({str(node.items[0])!r})"
+        if isinstance(node, f03.Real_Literal_Constant):
+            spelled = self.names.literal(node)
+            if spelled.startswith("F_") and self.semantics.declared_dtype(node) == "float32":
+                # ``0.2904_sp``: a literal of a kind the tree resolves to
+                # real(4) shares its hoisted name (and its double) with the
+                # same digits of any other kind; its value is the binary32
+                # the compiler reads (a default-kind one is hoisted as one)
+                return f"np.float32({spelled})"
+            return spelled
+        if isinstance(node, f03.Int_Literal_Constant):
             return self.names.literal(node)
         if isinstance(node, f03.Char_Literal_Constant):
-            return repr(str(node)[1:-1])
+            # the text between the delimiters with Fortran's doubled
+            # delimiter undone, as a module initialiser's is
+            # (``modules._character_literal``): Duo's label ``'A'''`` is A'
+            text = str(node)
+            quote = text[-1]
+            return repr(text[text.index(quote) + 1 : -1].replace(quote * 2, quote))
         if isinstance(node, f03.Logical_Literal_Constant):
             return "True" if ".TRUE." in str(node).upper() else "False"
         if isinstance(node, (f03.Hex_Constant, f03.Octal_Constant, f03.Binary_Constant)):
@@ -512,6 +773,15 @@ class Expressions:
             return f"({self.render(node.children[1])})"
         if isinstance(node, f03.Data_Ref):
             return self._data_ref(node)
+        if isinstance(node, f03.Proc_Component_Ref):
+            # ``obj%comp`` as the actual of a reference fparser read as a
+            # structure constructor (``f(x%names, 'urban')`` as a subscript):
+            # spelled ``Proc_Component_Ref(obj, '%', comp)``, three children
+            # with the ``%`` in the middle, which the binary-operator path
+            # below refused as ``operator '%'``. It is the component
+            # reference it reads as -- ``obj.comp`` -- and nothing else.
+            root, _, component = node.children
+            return f"{self.render(root)}.{pysafe(str(component).lower())}"
         if isinstance(node, f03.Array_Constructor):
             items = node.children[1]
             values = items.children if hasattr(items, "children") else [items]
@@ -523,12 +793,37 @@ class Expressions:
             if len(values) == 1 and isinstance(values[0], f03.Ac_Implied_Do):
                 return f"np.array({self.render(values[0])})"
             rendered = [
-                f"*{self.render(v)}" if isinstance(v, f03.Ac_Implied_Do) else self.render(v)
+                f"*{self.render(v)}"
+                if isinstance(v, f03.Ac_Implied_Do)
+                # an array element is its elements, in array element order:
+                # ``(/ 0._wp, optical_thickness(i,1:nLevels) /)`` (COSP2's
+                # modis_subcolumn) is nLevels + 1 values, not two
+                else f"*np.ravel({self.render(v)}, order='F')"
+                if self._is_ranked(v)
+                else self.render(v)
                 for v in values
             ]
-            return f"np.array([{', '.join(rendered)}])"
+            # a real(4) constructor is a binary32 array, whatever widths its
+            # literals render at (``0._wp`` is the Python float 0.0)
+            single = ", dtype=np.float32" if self.float_kind(node) == "float32" else ""
+            return f"np.array([{', '.join(rendered)}]{single})"
         if isinstance(node, (f03.Intrinsic_Function_Reference, f03.Part_Ref)):
             return self.reference(node)
+        if isinstance(node, Designator):
+            return node.text
+        if isinstance(node, f03.Function_Reference) and isinstance(
+            node.children[0], f03.Procedure_Designator
+        ):
+            # ``obj%f(...)`` where the argument list could not be a
+            # subscript (empty, a character literal): fparser already knows
+            # it is a call. With a subscript-shaped list it is a Data_Ref
+            # whose last part is a Part_Ref, and ``_data_ref`` decides.
+            designator = node.children[0]
+            return self.bound_function(
+                designator.children[0],
+                str(designator.children[2]).lower(),
+                _items(node.children[1]),
+            )
         if isinstance(node, f03.And_Operand):
             return self._not(node)
         if isinstance(node, f03.Structure_Constructor):
@@ -563,6 +858,29 @@ class Expressions:
             # only when the operands share a sign.
             return f"_f_int_div({rendered_left}, {rendered_right})"
 
+        if spelling == "/" and (
+            self.semantics.is_complex(left) or self.semantics.is_complex(right)
+        ):
+            # gfortran expands complex division its own way (Smith's range
+            # reduction, -fcx-fortran-rules); NumPy's differs in the last bits
+            if self._complex_pair_kind(left, right) == "complex64":
+                return f"_f_c4div({rendered_left}, {rendered_right})"
+            return f"_f_cdiv({rendered_left}, {rendered_right})"
+
+        if spelling == "*" and self._complex_pair_kind(left, right) == "complex64":
+            # a complex(4) product is GCC's expansion in binary32, each part
+            # rounded; NumPy's complex64 loops may fuse it (FMA)
+            return f"_f_c4mul({rendered_left}, {rendered_right})"
+
+        if spelling == "**" and self.complex_kind(left) == "complex64":
+            exponent = self.semantics.integer_literal(right)
+            if exponent == 1:
+                return rendered_left
+            if exponent == 2:
+                # gfortran expands a constant integer power: ``z**2`` is ``z*z``
+                return f"_f_c4mul({rendered_left}, {rendered_left})"
+            raise NoRule("a complex(4) power other than by 1 or 2: no binary32 expansion here")
+
         if spelling == "**":
             power = self._power(rendered_left, rendered_right, left, right)
             if power is not None:
@@ -571,10 +889,24 @@ class Expressions:
         if spelling == "//":
             return f"({rendered_left} + {rendered_right})"  # character concatenation
 
+        if spelling in ("+", "-", "*", "/") and self._single_constant(left, right):
+            # ``1./3.``: a constant expression of default-real literals is
+            # folded by the compiler in single precision, then promoted.
+            return (
+                f"np.float64(np.float32({rendered_left}) {ARITH_OPS[spelling]} "
+                f"np.float32({rendered_right}))"
+            )
+
         if spelling in ARITH_OPS:
+            single = self._binary32_operation(left, spelling, right, rendered_left, rendered_right)
+            if single is not None:
+                return single
             return f"({rendered_left} {ARITH_OPS[spelling]} {rendered_right})"
 
         if spelling in RELATIONAL_OPS:
+            rendered_left, rendered_right = self._binary32_widened(
+                left, right, rendered_left, rendered_right
+            )
             return self._comparison(spelling, left, right, rendered_left, rendered_right)
 
         if spelling in LOGICAL_OPS:
@@ -585,6 +917,41 @@ class Expressions:
             return f"({rendered_left} {LOGICAL_OPS[spelling]} {rendered_right})"
 
         raise NoRule(f"operator {operator!r}")
+
+    def _literal_leaves(self, node: Any) -> list[Any] | None:
+        """The literals of an arithmetic expression made of literals only,
+        or ``None`` when anything else (a name, a call) is in it."""
+        if isinstance(node, f03.Parenthesis):
+            return self._literal_leaves(node.children[1])
+        if isinstance(node, (f03.Real_Literal_Constant, f03.Int_Literal_Constant)):
+            return [node]
+        children = getattr(node, "children", None)
+        if children and len(children) == 2 and children[0] in ("+", "-"):
+            return self._literal_leaves(children[1])
+        if (
+            children
+            and len(children) == 3
+            and isinstance(children[1], str)
+            and children[1] in ("+", "-", "*", "/")
+        ):
+            left, right = self._literal_leaves(children[0]), self._literal_leaves(children[2])
+            return None if left is None or right is None else left + right
+        return None
+
+    def _single_constant(self, left: Any, right: Any) -> bool:
+        """Whether ``left op right`` is a constant expression the compiler
+        folds in single precision: literals only, every real one of the
+        default kind (no kind suffix, no ``d`` exponent) and hoisted as a
+        single (``F32_``, which is where the build's default real kind is
+        read). A whitelisted value (``1.``) is exact in either precision and
+        decides nothing; a double literal among them makes the whole double."""
+        leaves = [self._literal_leaves(left), self._literal_leaves(right)]
+        if leaves[0] is None or leaves[1] is None:
+            return False
+        reals = [n for n in leaves[0] + leaves[1] if isinstance(n, f03.Real_Literal_Constant)]
+        if not reals or any("_" in str(n) or "d" in str(n).lower() for n in reals):
+            return False
+        return any(str(self.names.literal(n)).startswith("F32_") for n in reals)
 
     def _implied_do(self, node: Any) -> str:
         """``(expr, i = lo, hi [, step])`` inside an array constructor: a
@@ -598,6 +965,34 @@ class Expressions:
         body = ", ".join(self.render(item) for item in items)
         span = f"range({low}, {high} + 1, {step})" if step else f"range({low}, {high} + 1)"
         return f"[{body} for {variable} in {span}]"
+
+    def _exact_literal_power(self, node: Any, exponent: int) -> str | None:
+        """``2.0**32_rb``: a literal to an integer literal power is a constant
+        expression gfortran folds, correctly rounded. Where the value is
+        exact in the literal's kind (Mersenne Twister's 2**32) every
+        evaluation gives it, and it is emitted as that value; else None."""
+        from fractions import Fraction
+
+        if not isinstance(node, (f03.Real_Literal_Constant, f03.Int_Literal_Constant)):
+            return None
+        dtype = self.semantics.declared_dtype(node)
+        if isinstance(node, f03.Real_Literal_Constant) and dtype not in ("float32", "float64"):
+            return None
+        text = str(node).split("_")[0].lower().replace("d", "e")
+        try:
+            value = Fraction(text) ** exponent
+        except (ValueError, ZeroDivisionError):
+            return None
+        width = {"float32": (24, 127), "float64": (53, 1023)}.get(str(dtype), (53, 1023))
+        num, den = value.numerator, value.denominator
+        if den & (den - 1) or num == 0:
+            return None  # not a dyadic rational: rounding would decide it
+        if abs(num).bit_length() > width[0] or den.bit_length() - 1 > width[1]:
+            return None
+        if float(abs(value)) >= 2.0 ** width[1]:
+            return None
+        kind = "float32" if dtype == "float32" else "float64"
+        return f"np.{kind}({float(value)!r})"
 
     def _power(self, left: str, right: str, left_node: Any, right_node: Any) -> str | None:
         """``x**n``, which the reference compiler may have lowered two ways."""
@@ -613,10 +1008,36 @@ class Expressions:
             return f"_f_ipow({left}, {right if exponent is None else exponent})"
         if exponent is None:
             exponent = self._folded_real_exponent(right_node)
+        if (
+            exponent is None
+            and not self.semantics.is_integer(right_node)
+            and (self.binary128_valued(left_node) or self.binary128_valued(right_node))
+        ):
+            # a real exponent in binary128: libquadmath's ``powq``, as gfortran
+            # calls it. An integer one is the multiplications below, in binary128
+            # because the operands are (``_f_powi`` is libgcc's ``__powitf2``).
+            return f"_fq_fn('pow', {left}, {right})"
+        base_kind = self.float_kind(left_node)
+        if base_kind == "float32":
+            right_kind = self.float_kind(right_node)
+            if exponent is None and right_kind == "float32":
+                # real(4)**real(4): libm's ``powf`` (libmvec's lane in a loop it
+                # vectorizes), as gfortran calls it: COSP2's gases, WAVEWATCH
+                # III's w3spr3 ``eb(ik) * sig(ik)**(2.*wwnmeanptail)``
+                return self._binary32_call("pow", f"{left}, {right}", [left_node, right_node])
+            if right_kind == "float64":
+                left = f"np.float64({left})"  # real(4)**real(8) is real(8)
+            elif right_kind in ("float32", "int") or exponent is not None:
+                # an integer power of a real(4): the multiplications, each
+                # rounded to single (libgcc's ``__powisf2`` for a variable one)
+                left = f"_f4({left})"
         if exponent is not None and exponent != 0:
             if not self.profile.int_pow_expand:
                 return f"({left} ** {exponent})"
             if abs(exponent) > MAX_EXPANDED_POWER:
+                folded = self._exact_literal_power(left_node, exponent)
+                if folded is not None:
+                    return folded
                 raise NoRule(f"integer power {exponent} is too large to expand")
             return expand_power(left, exponent)
         try:
@@ -648,10 +1069,18 @@ class Expressions:
         is what the call must return anyway; every other whole-number real
         exponent it expands only under ``-funsafe-math-optimizations``, so
         those stay the call the reference binary makes.
+
+        A named real PARAMETER is the same exponent: the compiler substitutes
+        the constant before it folds, so XClib's ``lam**Two`` (``Two =
+        2.0D0``) is ``lam*lam`` in the object code. As a ``pow`` call it
+        differed in the last digit on 5 of 20,000 points of
+        ``wggax_analy_erfc``, and QE's derivative benchmark saw it.
         """
         if not self.profile.int_pow_expand:
             return None
         value = self.semantics.integral_real_literal(node)
+        if value is None:
+            value = self.semantics.integral_real_parameter(node)
         return value if value in FOLDED_REAL_EXPONENTS else None
 
     def _integer_power(self, left_node: Any, right_node: Any) -> bool:
@@ -709,6 +1138,8 @@ class Expressions:
         spelling, and the name goes on ``assumed_scalar`` so the block
         report carries the assumption: ``not`` of a length-1 array is a
         wrong answer that raises nothing (ledger #32 row 5)."""
+        if self._bare_array_component(node):
+            return True
         if isinstance(node, f03.Name) and not self.semantics.rank_declared(node):
             self.assumed_scalar.add(str(node).lower())
             return False
@@ -718,6 +1149,29 @@ class Expressions:
             for name in walk(node, f03.Name):
                 self.assumed_scalar.add(str(name).lower())
             return False
+
+    def _bare_array_component(self, node: Any) -> bool:
+        """Whether a logical operand is a bare component its type declares an
+        array, or a comparison of one: COSP2's ``cosp_errorCheck`` asks
+        ``any(cospgridIN%lat .lt. -90 .OR. cospgridIN%lat .gt. 90)``.
+        ``rank`` keeps its scalar assumption for a bare component, and the
+        ``.OR.`` became Python's ``or`` of two arrays, which raises; the
+        type's declaration (``_component_rank``) settles it. A component
+        inside a function reference (``associated(x%p) .and. x%p(1) > 0``)
+        is no operand here, so a scalar test keeps its short circuit."""
+        while isinstance(node, f03.Parenthesis):
+            node = node.children[1]
+        if isinstance(node, f03.Data_Ref):
+            return bool(self.semantics._component_rank(node))
+        children = getattr(node, "children", None)
+        if (
+            children
+            and len(children) == 3
+            and isinstance(children[1], str)
+            and children[1].upper() in RELATIONAL_OPS
+        ):
+            return any(self._bare_array_component(side) for side in (children[0], children[2]))
+        return False
 
     # -- references -----------------------------------------------------------
 
@@ -744,16 +1198,27 @@ class Expressions:
         if name in self.semantics.generics:
             name = self.semantics.dispatch(name, items)
 
-        folded = self._constant_fold(name, items)
-        if folded is not None:
-            return folded
+        shadowed = self._shadows_intrinsic(name, items)
+        if not shadowed:
+            quad = self._binary128_intrinsic(name, items)
+            if quad is not None:
+                return quad
+            single = self._binary32_intrinsic(name, items)
+            if single is not None:
+                return single
+
+            folded = self._constant_fold(name, items)
+            if folded is not None:
+                return folded
 
         arguments = self._arguments(items)
         call = self._call(name, items, arguments)
         if call is not None:
             return call
+        if shadowed and name in self.names.use_bindings:
+            return f"{self.names.use_bindings[name]}({', '.join(arguments)})"
         try:
-            return self._intrinsic(name, items, arguments)
+            return self._binary32_preserved(name, items, self._intrinsic(name, items, arguments))
         except UnknownReference:
             bound = self.names.use_bindings.get(name)
             if bound is not None:
@@ -792,6 +1257,14 @@ class Expressions:
                 raise NoRule(f"unknown function or array {name!r}") from None
             return self.subscript(name, node.children[1])
 
+    def _is_ranked(self, node: Any) -> bool:
+        """Whether an expression is array-valued (rank > 0), as far as the
+        semantics can settle; scalar where it cannot."""
+        try:
+            return self.semantics.rank(node) > 0
+        except Unanalyzable:
+            return False
+
     def _unspelled_intrinsic(self, name: str, items: list[Any]) -> bool:
         """Whether an unresolved ``name(...)`` is a standard intrinsic this
         translation has no rule for, rather than an array it cannot see.
@@ -829,6 +1302,19 @@ class Expressions:
 
         return any(no_subscript(item) for item in items)
 
+    def _shadows_intrinsic(self, name: str, items: list[Any]) -> bool:
+        """Whether ``name(...)`` is a procedure with source that hides the
+        intrinsic of the same name: one of this module's, a sibling's, or a
+        USE-imported one (COSP2's quickbeam_optics: ``USE math_lib, ONLY:
+        gamma``, a series approximation, not libm's ``tgammaf``). A
+        USE-imported name referenced with an argument list is a function
+        unless the list is a substring range."""
+        if name in self.semantics.procedures or name in self.remotes:
+            return True
+        return name in self.names.use_bindings and not any(
+            isinstance(item, f03.Subscript_Triplet) for item in items
+        )
+
     def _is_procedure_dummy(self, name: str, arglist: Any) -> bool:
         """Whether ``name(...)`` calls a callable this subprogram was passed.
 
@@ -847,14 +1333,32 @@ class Expressions:
         return argument is not None and not argument.get("dims") and argument.get("dtype") != "str"
 
     def bound(self, text: str, substitutions: dict[str, str] | None = None) -> str:
-        """Declared bound text -> Python. Bound texts are simple -- names,
-        integers, ``+ - * /``, parentheses, ``size(a, n)`` -- by construction;
-        anything else refuses the statement that needed the bound.
+        """Declared bound text -> Python: the simple spellings token by token
+        (``_bound_tokens``); a specification expression that calls another
+        intrinsic over the dummies (COSP2's compute_toa_reflectace:
+        ``cloudIndicies(COUNT(tau(1:nLevels) > 0))``) as the expression it
+        is, rendered like the body's, its value an integer count. What
+        neither reads refuses the statement that needed the bound.
 
         ``substitutions`` is for a *callee's* bound read in its caller
         (``extent``): a name that is one of the callee's dummies is the
         actual the call binds to it, parenthesised, and one the call leaves
         unbound refuses, as it does when it is the whole bound."""
+        try:
+            return self._bound_tokens(text, substitutions)
+        except NoRule:
+            if substitutions or not SPEC_INTRINSIC_CALL.search(text):
+                raise
+            try:
+                node = f03.Expr(text)
+                rendered = self.render(node)
+            except Exception:  # the parser or the renderer: the token path's refusal stands
+                raise NoRule(f"dim expr {text!r}") from None
+            return f"int({rendered})"
+
+    def _bound_tokens(self, text: str, substitutions: dict[str, str] | None = None) -> str:
+        """Bound texts that are simple -- names, integers, ``+ - * /``,
+        parentheses, ``size(a, n)``, max/min and the conversions."""
 
         # An automatic array sized off another argument. UBOUND is the same
         # question on an axis based at one, and the dimension may be written
@@ -896,15 +1400,55 @@ class Expressions:
             elif "%" in piece:
                 # ``bounds%begp`` sizing a local: the component of a dummy,
                 # which is an attribute of the same name on this side.
-                root, component = (t.strip() for t in piece.split("%", 1))
-                rendered.append(f"{self.names.symbol(root)}.{pysafe(component.lower())}")
+                # ``idwbuff(1)%beg`` is the component of an element of an
+                # array of derived type (MFC's index windows, module state
+                # set at run time), and ``eqn_idx%stress%end`` a chain: the
+                # element by its literal subscript, then attribute by
+                # attribute.
+                chain = COMPONENT_BOUND.fullmatch(piece)
+                assert chain is not None
+                root, element, components = chain.groups()
+                head = self.names.symbol(root)
+                if element is not None and element in ("1", "2", "3"):
+                    head = f"{head}[{int(element) - 1}]"
+                elif element is not None:
+                    # a literal the body never spells has no hoisted
+                    # constant; a subscript is exact as a Python int
+                    hoisted = self.names.literals.get(element) or element
+                    head = f"{head}[({hoisted}) - 1]"
+                for component in components.split("%")[1:]:
+                    head = f"{head}.{pysafe(component.strip().lower())}"
+                rendered.append(head)
+            elif (element := ELEMENT_BOUND.fullmatch(piece)) is not None and element.group(
+                1
+            ).lower() not in ("max", "min"):
+                # ``rep_v(3)``: the element of a rank-1 array (unit lower
+                # bound), not a call -- the only kind of reference a bound
+                # holds besides max/min and the extent inquiries above.
+                name = element.group(1).lower()
+                dims = (self.semantics.declaration(name) or {}).get("dims") or []
+                if len(dims) != 1 or str(dims[0].get("lb", "1")) != "1":
+                    raise NoRule(f"dim expr {text!r}")
+                rendered.append(f"{self.names.symbol(name)}[{int(element.group(2)) - 1}]")
             elif piece.lower() in ("max", "min") and text[match.end() :].lstrip().startswith("("):
                 # ``max(2, edsclr_dim)`` sizing a local (CLUBB's windm
                 # solver): Python spells the two intrinsics the same way,
-                # and a bound's operands are integers. The only calls a
-                # bound may carry; a comma is legal inside one of them alone.
+                # and a bound's operands are integers. A comma is legal
+                # inside one of these calls alone.
                 rendered.append(piece.lower())
                 opens_intrinsic = True
+            elif (
+                piece.lower() in BOUND_INTRINSICS
+                and text[match.end() :].lstrip().startswith("(")
+                and not self.semantics.is_array(piece.lower())
+            ):
+                # ``dimension(nint(kOBL_depth))`` (CVMix's KPP work arrays,
+                # a real dummy rounded to a count): the intrinsic as the
+                # body spells it. Bare, ``nint`` is a name nothing defines.
+                # A conversion's comma would be its KIND, which a count
+                # does not need; it is refused below rather than passed on.
+                rendered.append(self.scalar_table[piece.lower()])
+                opens_intrinsic = piece.lower() not in KIND_CONVERSIONS
             elif re.match(r"[A-Za-z_]", piece):
                 if substitutions is not None and piece.lower() in substitutions:
                     actual = substitutions[piece.lower()]
@@ -914,10 +1458,11 @@ class Expressions:
                 else:
                     rendered.append(self.names.symbol(piece))
             elif piece.isdigit() and piece not in ("0", "1", "2"):
-                hoisted = self.names.literals.get(piece)
-                if hoisted is None:
-                    raise NoRule(f"declared dim literal {piece}")
-                rendered.append(hoisted)
+                # ``fdelta(jpb1:jpb2)`` with the constant module's values
+                # substituted is ``(16:29)``: a literal the body never spells
+                # has no hoisted constant, and a bound is exact as a Python
+                # int (RRTMG's SW cldprop_sw deferred whole over it).
+                rendered.append(self.names.literals.get(piece) or piece)
             elif piece == "(":
                 calls.append(opens_intrinsic)
                 opens_intrinsic = False
@@ -970,14 +1515,46 @@ class Expressions:
         tail = f", {step_text}" if step_text else ""
         return f"slice({lower_text or 'None'}, {upper_text or 'None'}{tail})"
 
+    def run_bounded_state(self, name: str) -> bool:
+        """Whether ``name`` is this module's own allocatable whose ALLOCATEs
+        leave its lower bounds to the run (``CONFLICTING_BOUNDS``): the
+        module that allocates it can keep the bounds beside it. A
+        companion's keeps the refusal -- its bounds live in its module."""
+        record = self.semantics.module or {}
+        return any(
+            str(state.get("name", "")).lower() == name.lower() and state.get("allocatable")
+            for state in record.get("module_state") or ()
+        )
+
+    def state_bound_key(self, name: str) -> str:
+        """``module.name``: where the module keeps an allocatable's bounds."""
+        return f"{(self.semantics.module or {}).get('module', '')}.{name.lower()}"
+
     def subscript(self, name: str, arglist: Any) -> str:
         """An array element or slice, shifted to zero-based."""
         declaration = self.semantics.declaration(name)
+        if name in self.pointer_conflicts:
+            raise NoRule(f"pointer {name!r}: {self.pointer_conflicts[name]}")
         dims = self.allocated_bounds.get(name, (declaration or {}).get("dims"))
+        if dims == CONFLICTING_BOUNDS and name.lower() in self.run_bounded_pointers:
+            key, rank = self.run_bounded_pointers[name.lower()]
+            dims = [{"lb": f"{RUN_ORIGIN}_f_state_lb({key!r}, {axis + 1})"} for axis in range(rank)]
+        if dims == CONFLICTING_BOUNDS and self.run_bounded_state(name):
+            # The module's own allocatable, allocated from different bases
+            # on different paths (MFC's ``rho_sf``): the executed ALLOCATE's
+            # bounds, which the module keeps beside it (``_f_state_lb``),
+            # looked up by name -- the lookup reads nothing the source does
+            # not, so a block that only writes the array still writes only.
+            key = self.state_bound_key(name)
+            dims = [
+                {"lb": f"{RUN_ORIGIN}_f_state_lb({key!r}, {axis + 1})"}
+                for axis in range(len((declaration or {}).get("dims") or ()))
+            ]
         if dims == CONFLICTING_BOUNDS:
+            why = self.allocate_conflicts.get(name)
             raise NoRule(
                 f"module allocatable {name!r} is allocated with lower bounds that do not "
-                "agree, or with one this subprogram cannot evaluate"
+                "agree, or with one this subprogram cannot evaluate" + (f": {why}" if why else "")
             )
         positions = indexing.describe(arglist, dims, rank_of=self.semantics.rank)
         symbol = self.names.symbol(name)
@@ -1166,7 +1743,12 @@ class Expressions:
 
         Constant folding upstream still works on the raw text: it is doing
         arithmetic on the Fortran, not naming anything.
+
+        An origin only the run knows (``RUN_ORIGIN``, a component's lower
+        bound read from its object) is already Python.
         """
+        if origin.startswith(RUN_ORIGIN):
+            return origin[len(RUN_ORIGIN) :]
         return self.bound(origin)
 
     def _shift(self, rendered: str, origin: str) -> str:
@@ -1175,10 +1757,55 @@ class Expressions:
         return f"({rendered}) - ({self._origin(origin)})"
 
     def _data_ref(self, node: Any) -> str:
-        """``a % b % c(i, k)`` -> ``a.b.c[i - 1, k - 1]``."""
-        parts = []
+        """``a % b % c(i, k)`` -> ``a.b.c[i - 1, k - 1]``.
+
+        A component of a section of an array of records (``a(:)%c``,
+        ``a(i:j)%c%d``) is the array of that component over the section, as
+        gfortran evaluates it: ``_f_record_parts(_f_records(a)[:], lambda _r:
+        _r.c)``, whether the records are a NumPy object array or a list."""
+        parts: list[str] = []
+        section: list[Any] = []
+        rendered = self._data_ref_parts(node, parts, section)
+        if rendered is not None:
+            return rendered
+        if section and section[0] < len(parts) - 1:
+            at, records = section
+            rest = ".".join(parts[at + 1 :])
+            return f"_f_record_parts({records}, lambda _r: _r.{rest})"
+        return ".".join(parts)
+
+    def section_component(self, node: Any) -> tuple[str, str] | None:
+        """``a(sec)%c%d`` as the section's records and ``"c.d"``: a component,
+        named by plain components, of a section of an array of records
+        (WAVEWATCH III's ``PTR%B(:,:)%N = 0`` in ``gsu_create``); else None."""
+        parts: list[str] = []
+        section: list[Any] = []
+        if self._data_ref_parts(node, parts, section) is not None or not section:
+            return None
+        at, records = section
+        rest = ".".join(parts[at + 1 :])
+        return (records, rest) if re.fullmatch(r"\w+(?:\.\w+)*", rest) else None
+
+    def written_ref(self, node: Any) -> str:
+        """A data-ref the statement defines. A component of a section of an
+        array of records (``a(:)%c = 0``, an OUT actual ``a(:)%c``) is a
+        value here, not storage: refused by name."""
+        rendered = self._data_ref(node)
+        if rendered.startswith("_f_record_parts("):
+            raise NoRule("a component of a section of an array of records, defined")
+        return rendered
+
+    def _data_ref_parts(self, node: Any, parts: list[str], section: list[Any]) -> str | None:
+        """``_data_ref``'s parts, appended to ``parts``; ``section`` the first
+        part subscripted by a section (its position in ``parts``, the section
+        of the records). A whole reference (a bound call) is returned."""
         for position, component in enumerate(node.children):
-            if isinstance(component, f03.Name):
+            if isinstance(component, f03.Data_Ref):
+                # fparser nests them when the chain is long enough.
+                whole = self._data_ref_parts(component, parts, section)
+                if whole is not None:
+                    return whole
+            elif isinstance(component, f03.Name):
                 name = str(component)
                 parts.append(self.names.symbol(name) if position == 0 else pysafe(name.lower()))
             elif isinstance(component, f03.Part_Ref):
@@ -1191,21 +1818,38 @@ class Expressions:
                     called = ", ".join(self.render(item) for item in _items(component.children[1]))
                     parts.append(f"{head}({called})")
                     continue
+                if position == len(node.children) - 1 and position > 0:
+                    # ``obj%f(args)`` with a subscript-shaped argument list:
+                    # a component that is a binding of the prefix's type is
+                    # a function reference, not an element of an array.
+                    prefix_type = self.semantics.chain_type(list(node.children[:position]))
+                    if (
+                        prefix_type is not None
+                        and self.semantics.component_of(prefix_type, name) is None
+                        and self.semantics.binding_of(prefix_type, name) is not None
+                    ):
+                        prefix = Designator(".".join(parts), prefix_type)
+                        return self.bound_function(prefix, name, _items(component.children[1]))
+                if position > 0:
+                    # Neither a component nor a binding of a type whose whole
+                    # ancestry is known: ``procedure(func), pointer :: f``.
+                    # ``me%f(x)`` calls it; ``me.f[x - 1]`` would index it.
+                    owner = self.semantics.chain_type(list(node.children[:position]))
+                    if owner is not None and self.semantics.is_procedure_component(owner, name):
+                        raise NoRule(f"call through the procedure component {name!r}")
                 dims = self._component_dims(node, position, name)
                 positions = indexing.describe(
                     component.children[1], dims, rank_of=self.semantics.rank
                 )
-                array = ".".join([*parts, head])
-                subscripts = ", ".join(
-                    self._position(p, array, axis, dims) for axis, p in enumerate(positions)
-                )
+                subscripts = ", ".join(self._position(p) for p in positions)
+                if not section and any(p.kind is not Kind.INDEX for p in positions):
+                    # the section of the records (a list taken as an array)
+                    records = ".".join([*parts, head])
+                    section += [len(parts), f"_f_records({records})[{subscripts}]"]
                 parts.append(f"{head}[{subscripts}]")
-            elif isinstance(component, f03.Data_Ref):
-                # fparser nests them when the chain is long enough.
-                parts.append(self._data_ref(component))
             else:
                 raise NoRule(f"data-ref component {type(component).__name__}")
-        return ".".join(parts)
+        return None
 
     def selector_dims(self, selector: Any) -> Any:
         """The dims an ``associate`` alias inherits from its selector.
@@ -1213,13 +1857,17 @@ class Expressions:
         ``slatop => pftcon%slatop`` binds a name the body then subscripts as
         a plain array, so the shift the component carries -- its allocated
         lower bound -- has to travel with the alias, or the alias is shifted
-        by one where the selector would have been shifted by zero.
+        by one where the selector would have been shifted by zero. A
+        subscripted selector is a section, based at 1.
         """
         if not isinstance(selector, f03.Data_Ref) or len(selector.children) != 2:
             return None
         component = selector.children[1]
         if isinstance(component, f03.Part_Ref):
-            component = component.children[0]
+            # A section (MARBL's ``PAR_in => PAR%interface(0,:)``, the
+            # component allocated from 0): LBOUND of a section is 1 on
+            # every axis, and so is the alias's.
+            return None
         if not isinstance(component, f03.Name):
             return None
         return self._component_dims(selector, 1, str(component).lower())
@@ -1237,13 +1885,30 @@ class Expressions:
             return None
         root = node.children[0]
         root_name = str(root.children[0] if isinstance(root, f03.Part_Ref) else root).lower()
-        declared = self.semantics.declaration(root_name)
-        match = DERIVED_TYPE.match(str((declared or {}).get("dtype", "")))
-        if match is None:
+        # ``derived_type_of``, not the declaration: a function's record result
+        # (``function initialize_scalar(seed) result(twister)``) has no
+        # declaration of its own, and its ``twister%state(0:)`` is no less
+        # based at 0.
+        type_name = self.semantics.derived_type_of(root_name)
+        if type_name is None:
             return None
-        record = self.semantics.types.get(match.group(1).lower(), {}).get(component)
+        record = self.semantics.types.get(type_name, {}).get(component)
         if not record:
             return None
+        if record.get("run_bounds") and not record.get("allocated_dims"):
+            # An allocatable component keeps the bounds it was allocated
+            # with, and the tree allocates this one from more than one base
+            # (MFC's ``q_prim_vf(i)%sf`` from ``idwbuff(1)%beg``, from 0, from
+            # 1): each axis is shifted by the object's own lower bound, read
+            # at run time from the object (1 where it carries none).
+            holder = self.render(root)
+            return [
+                {
+                    "lb": f"{RUN_ORIGIN}_f_component_lb({holder}, {component!r}, {axis + 1})",
+                    "ub": d.get("ub"),
+                }
+                for axis, d in enumerate(record.get("dims") or ())
+            ]
         return record.get("allocated_dims") or record.get("dims")
 
     # -- calls ----------------------------------------------------------------
@@ -1315,6 +1980,19 @@ class Expressions:
             span = " * ".join(f"({axis})" for axis in extents)
             flat = rendered if rank == 1 else f"np.ravel({rendered}, order='F')"
             return f"np.reshape({flat}[:{span}], ({', '.join(extents)},), order='F')"
+        if rank is not None and rank > len(formal_dims) and formal.get("intent") == "IN":
+            # The same association from a higher rank: COSP2's lidar_column hands
+            # ``tmpFlip(npoints,1,llm)`` to cosp_cldfrac's ``tmp(npoints,nlev)``,
+            # and the rank-3 array subscripted with two indices was an array where
+            # the callee compares a value. The actual's elements in array element
+            # order fill the dummy. An INTENT(IN) dummy only: the reshaped actual
+            # may be a copy, which a dummy the callee defines would write into.
+            extents = [self.extent(d, substitutions) for d in formal_dims]
+            span = " * ".join(f"({axis})" for axis in extents)
+            return (
+                f"np.reshape(np.ravel({rendered}, order='F')[:{span}], "
+                f"({', '.join(extents)},), order='F')"
+            )
         if element:
             return self.sequence_association(actual, formal_dims, substitutions)
         if rank == len(formal_dims) and rank > 1 and isinstance(actual, f03.Name):
@@ -1643,6 +2321,416 @@ class Expressions:
                 rendered.append(self.render(item))
         return rendered
 
+    def float_kind(self, node: Any) -> str | None:
+        """The type of a numeric expression as Fortran evaluates it:
+        ``float32`` (real(4), the default real unless the build widened it),
+        ``float64``, ``float128``, ``int``, or ``None`` where a leaf's type is
+        not known here (a function no record types, a stub). Read off the
+        declarations and the kind rules -- an integer operand takes the
+        real's kind, two reals the wider -- nothing else is inferred."""
+        try:
+            if self.semantics.is_integer(node):
+                return "int"
+            if self.semantics.is_logical_or_character(node):
+                return None
+        except Unanalyzable:
+            pass  # an unanalysable node answers by its operands
+        if isinstance(node, (f03.Actual_Arg_Spec, f03.Component_Spec)):
+            return self.float_kind(node.children[1])
+        if isinstance(node, f03.Parenthesis):
+            return self.float_kind(node.children[1])
+        if isinstance(node, (f03.Name, f03.Real_Literal_Constant, f03.Data_Ref)):
+            return self._real_kind_of(self.semantics.declared_dtype(node))
+        if isinstance(node, (f03.Part_Ref, f03.Intrinsic_Function_Reference)):
+            name = str(node.children[0]).lower()
+            if self.semantics.is_array(name):
+                return self._real_kind_of(self.semantics.declared_dtype(node))
+            canonical = self.semantics.canonical_intrinsic(name)
+            items = _items(node.children[1])
+            positional = [i for i in items if not isinstance(i, f03.Actual_Arg_Spec)]
+            if canonical in ("real", "dble", "float", "sngl", "dfloat"):
+                return self._real_conversion_kind(canonical, items)
+            if (
+                canonical in BINARY32_INTRINSICS
+                or canonical in BINARY32_PRESERVING
+                or canonical
+                in (
+                    "sum",
+                    "product",
+                    "maxval",
+                    "minval",
+                    "epsilon",
+                    "tiny",
+                    "huge",
+                )
+            ):
+                kinds = [self.float_kind(i) for i in positional[:2] if i is not None]
+                return self._combined_kind(kinds) if kinds else None
+            record = self.semantics.procedures.get(canonical)
+            if record is not None and record.get("result_dtype") in REAL_KINDS:
+                return str(record["result_dtype"])
+            return None
+        if isinstance(node, f03.Array_Constructor):
+            # ``(/(i, i=0, n-1)/)``: integer-valued elements are an integer array
+            items = node.children[1]
+            values = (
+                [items]
+                if isinstance(items, f03.Ac_Implied_Do) or not hasattr(items, "children")
+                else list(items.children)
+            )
+            kinds = []
+            for value in values:
+                while isinstance(value, f03.Ac_Implied_Do):
+                    inner = value.children[0]
+                    value = (
+                        inner.children[0]
+                        if hasattr(inner, "children")
+                        and not isinstance(inner, (f03.Name, f03.Ac_Implied_Do))
+                        and len(inner.children) == 1
+                        else inner
+                    )
+                kinds.append(self.float_kind(value))
+            return self._combined_kind(kinds) if kinds else None
+        children: Any = getattr(node, "children", None) or ()
+        if len(children) == 2 and isinstance(children[0], str) and children[0] in ("+", "-"):
+            return self.float_kind(children[1])
+        if len(children) == 3 and isinstance(children[1], str):
+            if children[1] in ("+", "-", "*", "/", "**"):
+                return self._combined_kind(
+                    [self.float_kind(children[0]), self.float_kind(children[2])]
+                )
+        return None
+
+    def complex_kind(self, node: Any) -> str | None:
+        """``complex64`` or ``complex128`` for a complex expression whose kind
+        the declarations say, else ``None`` (not complex, or not known here:
+        a complex literal, a function no record types). Fortran's rules: two
+        complex operands the wider, a real(8) beside a complex(4) widens it,
+        an integer or real(4) operand takes the complex's kind."""
+        if not self.semantics.is_complex(node):
+            return None
+        if isinstance(node, f03.Parenthesis):
+            return self.complex_kind(node.children[1])
+        children: Any = getattr(node, "children", None) or ()
+        if len(children) == 2 and isinstance(children[0], str) and children[0] in ("+", "-"):
+            return self.complex_kind(children[1])
+        if len(children) == 3 and isinstance(children[1], str):
+            if children[1] in ("+", "-", "*", "/", "**"):
+                return self._complex_pair_kind(children[0], children[2])
+            return None
+        if isinstance(node, (f03.Name, f03.Data_Ref)):
+            declared = str(self.semantics.declared_dtype(node) or "")
+            return declared if declared in ("complex64", "complex128") else None
+        if isinstance(
+            node, (f03.Part_Ref, f03.Intrinsic_Function_Reference, f03.Function_Reference)
+        ):
+            name = str(node.children[0]).lower()
+            if self.semantics.is_array(name):
+                declared = str(self.semantics.declared_dtype(node) or "")
+                return declared if declared in ("complex64", "complex128") else None
+            items = _items(node.children[1])
+            positional = [i for i in items if not isinstance(i, f03.Actual_Arg_Spec)]
+            if name == "cmplx":
+                kinds = [
+                    i.children[1]
+                    for i in items
+                    if isinstance(i, f03.Actual_Arg_Spec) and str(i.children[0]).lower() == "kind"
+                ] or positional[2:3]
+                if not kinds:
+                    return "complex64"  # the default complex, single as the default real
+                dtype = self._kind_dtype(self.render(kinds[0]))
+                return {"float32": "complex64", "float64": "complex128"}.get(str(dtype))
+            if name in ("conjg", "sqrt", "exp", "log", "sin", "cos", "tan", "sinh", "cosh", "tanh"):
+                return self.complex_kind(positional[0]) if positional else None
+            record = self.semantics.procedures.get(name)
+            if record is not None and record.get("result_dtype") in ("complex64", "complex128"):
+                return str(record["result_dtype"])
+        return None
+
+    def _complex_pair_kind(self, left: Any, right: Any) -> str | None:
+        """The kind of a binary operation with a complex operand (``None``
+        when neither is complex or a kind is not known)."""
+        kinds = []
+        for side in (left, right):
+            if self.semantics.is_complex(side):
+                kind = self.complex_kind(side)
+                if kind is None:
+                    return None
+                kinds.append(kind)
+            else:
+                real = self.float_kind(side)
+                if real not in ("int", "float32", "float64"):
+                    return None
+                kinds.append("complex128" if real == "float64" else "complex64")
+        if len(kinds) != 2 or not any(self.semantics.is_complex(s) for s in (left, right)):
+            return None
+        return "complex128" if "complex128" in kinds else "complex64"
+
+    def _real_kind_of(self, declared: str | None) -> str | None:
+        """A declared dtype as a real kind. Another module's variable may
+        carry its kind unresolved (``UNKNOWN_REAL_KIND(wp)``: its record was
+        made without the kinds module); the kind name resolves through this
+        unit's kinds, which import the same one (COSP2's ``mod_modis_sim``
+        state ``re_water_min``, real(wp), read by ``cosp_modis_init``)."""
+        if declared in REAL_KINDS:
+            return declared
+        if str(declared or "") in ("int32", "int64"):
+            return "int"  # another module's INTEGER parameter: is_integer may not see it
+        match = re.fullmatch(r"UNKNOWN_REAL_KIND\((\w+)\)", str(declared or ""))
+        if match is None:
+            return None
+        table = {**{k.lower(): v for k, v in self.kind_map.items()}, **self.semantics._kind_map()}
+        resolved = table.get(match.group(1).lower())
+        return resolved if resolved in REAL_KINDS else None
+
+    @staticmethod
+    def _combined_kind(kinds: list[str | None]) -> str | None:
+        """The kind Fortran evaluates mixed operands in; ``None`` when any is
+        unknown (an unknown operand may be the wider one)."""
+        if not kinds or any(k is None for k in kinds):
+            return None
+        for kind in ("float128", "float64", "float32"):
+            if kind in kinds:
+                return kind
+        return "int"
+
+    def _real_conversion_kind(self, name: str, items: list[Any]) -> str | None:
+        """The kind ``real(x[, kind])``/``float``/``sngl``/``dble`` gives: the
+        KIND argument's, else the default real for ``real``/``float``/``sngl``
+        of an integer or a real (the standard's Case (i)), double for
+        ``dble``."""
+        if name in ("dble", "dfloat"):
+            return "float64"
+        if name == "sngl":
+            return "float32"
+        kinded = self._conversion_dtype(name, items)
+        if kinded is not None:
+            return kinded
+        positional = [i for i in items if not isinstance(i, f03.Actual_Arg_Spec)]
+        if positional and self.float_kind(positional[0]) not in ("int", *REAL_KINDS):
+            return None  # a complex or unknown argument keeps its own rule
+        assumed = {k.lower(): v for k, v in self.kind_map.items()}.get("", "")
+        return assumed if assumed in ("float32", "float64") else "float32"
+
+    def _binary32_operation(
+        self, left: Any, spelling: str, right: Any, rendered_left: str, rendered_right: str
+    ) -> str | None:
+        """``+ - * /`` with a real(4) operand. Both real(4) (or one an
+        integer, converted to real(4) first, as Fortran converts it): the
+        result rounded to binary32 (``_f4``) -- exact where NumPy already
+        computed in float32, and the correctly rounded single where a
+        float64 leaf (a hoisted literal, a NumPy integer) promoted it, since
+        a binary64 + - * / of binary32 values rounded once to binary32 is the
+        binary32 operation. A real(4) beside a real(8): the real(4) widened
+        exactly first (``np.float64``), so a weak Python float on the other
+        side cannot pull the operation down to single."""
+        kinds = (self.float_kind(left), self.float_kind(right))
+        if "float32" not in kinds or spelling == "**":
+            # a power is ``_power``'s: an integer exponent is not converted
+            return None
+        operator = ARITH_OPS[spelling]
+        if all(k in ("float32", "int") for k in kinds):
+            parts = [
+                rendered if kind == "float32" else f"np.float32({rendered})"
+                for rendered, kind in zip((rendered_left, rendered_right), kinds, strict=True)
+            ]
+            return f"_f4({parts[0]} {operator} {parts[1]})"
+        if "float64" in kinds:
+            widened = self._binary32_widened(left, right, rendered_left, rendered_right)
+            if widened == (rendered_left, rendered_right):
+                return None
+            return f"({widened[0]} {operator} {widened[1]})"
+        return None
+
+    @staticmethod
+    def _held_as_binary32(node: Any, rendered: str) -> bool:
+        """Whether a real(4) operand may be a NumPy float32 at run time: a
+        default-kind literal is hoisted as the double of its binary32 value
+        (``F32_``) or written as an exact Python float, and needs no
+        widening; anything else (a variable, an element, a result) does."""
+        if isinstance(node, f03.Real_Literal_Constant):
+            return rendered.startswith("np.float32(")
+        return True
+
+    def _binary32_widened(
+        self, left: Any, right: Any, rendered_left: str, rendered_right: str
+    ) -> tuple[str, str]:
+        """A comparison of a real(4) with a real(8): the real(4) widened
+        exactly, as Fortran converts it, never the double rounded to single."""
+        kinds = (self.float_kind(left), self.float_kind(right))
+        if "float32" in kinds and "float64" in kinds:
+            return (
+                f"np.float64({rendered_left})"
+                if kinds[0] == "float32" and self._held_as_binary32(left, rendered_left)
+                else rendered_left,
+                f"np.float64({rendered_right})"
+                if kinds[1] == "float32" and self._held_as_binary32(right, rendered_right)
+                else rendered_right,
+            )
+        return rendered_left, rendered_right
+
+    def _binary32_intrinsic(self, name: str, items: list[Any]) -> str | None:
+        """A conversion to real(4) (``real(x)``, ``real(x, 4)``, ``sngl``,
+        ``float``): rounded once to binary32 (``_f4``); an intrinsic of
+        real(4) arguments that gfortran calls libm for: the shim's
+        (``_f4_fn``)."""
+        positional = [item for item in items if not isinstance(item, f03.Actual_Arg_Spec)]
+        if not positional:
+            return None
+        if name in ("real", "float", "sngl"):
+            if self._real_conversion_kind(name, items) != "float32":
+                return None
+            if self.float_kind(positional[0]) not in ("int", *REAL_KINDS):
+                return None
+            if self.binary128_valued(positional[0]):
+                return None
+            return f"_f4({self.render(positional[0])})"
+        if name in BINARY32_INTRINSICS and len(positional) <= 2:
+            kinds = [self.float_kind(i) for i in positional]
+            if kinds and all(k == "float32" for k in kinds):
+                arguments = ", ".join(self.render(item) for item in positional)
+                return self._binary32_call(name, arguments, positional)
+        return None
+
+    def _binary32_call(self, name: str, arguments: str, operands: list[Any]) -> str:
+        """A real(4) libm intrinsic (or ``**``) as the compiled loop computes it:
+        libmvec's lane in a DO loop the compiler vectorized -- unless no
+        operand changes in that loop: invariant motion then computes it once,
+        before the loop, by libm's scalar routine (COSP2's ``gases``:
+        ``th**(0.8)`` in the loop over the water-vapour bands); in an array
+        statement, as the report says of the statement."""
+        if self.lane is not None:
+            if not self.lane_variant or any(
+                n in self.lane_variant for operand in operands for n in names_in(operand)
+            ):
+                index, low, high = self.lane
+                at = f"({index}) - ({low}), ({high}) - ({low}) + 1"
+                return f"_f4_fn({name!r}, {arguments}, at=({at}))"
+            return f"_f4_fn({name!r}, {arguments})"
+        if (
+            name in ("sin", "cos")
+            and not self.vector_statement
+            and len(operands) == 1
+            and id(operands[0]) in self.sincos_operands
+        ):
+            # SIN and COS of one value, fused by GCC into ``sincosf``, whose
+            # sine glibc 2.28 rounds differently from ``sinf``'s on some
+            # operands (WW3's w3sln1, w3iope: 1 ulp)
+            name = f"sincos_{name}"
+        if self.vector_statement is not None:
+            return f"_f4_fn({name!r}, {arguments}, vector={self.vector_statement})"
+        return f"_f4_fn({name!r}, {arguments})"
+
+    def _binary32_preserved(self, name: str, items: list[Any], rendered: str) -> str:
+        """An intrinsic whose real(4) result is exact or correctly rounded
+        from its real(4) operands (ABS, MAX, SQRT, MOD, ...): its value as a
+        binary32 (``_f4``), whatever width the spelling computed it in."""
+        if name not in BINARY32_PRESERVING:
+            return rendered
+        positional = [item for item in items if not isinstance(item, f03.Actual_Arg_Spec)]
+        kinds = [self.float_kind(i) for i in positional]
+        if kinds and "float32" in kinds and all(k in ("float32", "int") for k in kinds):
+            return f"_f4({rendered})"
+        return rendered
+
+    def binary128_valued(self, node: Any) -> bool:
+        """Whether an expression is real(16)-valued: a binary128 operand in
+        it that no integer, logical or narrowing conversion consumes. Fortran
+        evaluates the whole of a numeric expression with one real(16)
+        operand in real(16); the operands' declarations say so, nothing else
+        is inferred (a function's result of the kind is not seen)."""
+        try:
+            if self.semantics.is_integer(node) or self.semantics.is_logical_or_character(node):
+                return False
+        except Unanalyzable:
+            pass  # an unanalysable node answers by its operands
+        if isinstance(node, (f03.Actual_Arg_Spec, f03.Component_Spec)):
+            return self.binary128_valued(node.children[1])
+        if isinstance(node, (f03.Name, f03.Real_Literal_Constant, f03.Data_Ref)):
+            return self.semantics.declared_dtype(node) == "float128"
+        if isinstance(node, (f03.Part_Ref, f03.Intrinsic_Function_Reference)):
+            name = str(node.children[0]).lower()
+            if self.semantics.is_array(name):
+                return self.semantics.declared_dtype(node) == "float128"
+            canonical = self.semantics.canonical_intrinsic(name)
+            items = _items(node.children[1])
+            if canonical in ("real", "dble", "float", "sngl", "dfloat"):
+                return self._conversion_dtype(canonical, items) == "float128"
+            if canonical in BINARY128_INTRINSICS or canonical in BINARY128_PRESERVING:
+                return any(self.binary128_valued(item) for item in items)
+            return False
+        children = getattr(node, "children", None) or ()
+        return any(
+            self.binary128_valued(c) for c in children if not isinstance(c, str) and c is not None
+        )
+
+    def _binary128_constant(self, node: Any) -> bool:
+        """A constant of kind 16 -- the module's own parameter, or another
+        module's (no declaration in this scope, a binary128 dtype from the
+        module that defines it): a constants file's ``_FQuad``."""
+        name = str(node).lower()
+        declared = self.semantics.declaration(name)
+        if declared is not None:
+            own = self.semantics.module.get("module_parameters") or []
+            return declared.get("dtype") == "float128" and any(declared is p for p in own)
+        # no declaration in scope: a companion module's parameter or a
+        # use-imported constant (``_dispatch_declaration``), never a variable
+        return self.semantics.declared_dtype(node) == "float128"
+
+    def _conversion_dtype(self, name: str, items: list[Any]) -> str | None:
+        """The real kind ``real(x, kind)``/``dble(x)`` converts to: its kind
+        argument resolved through the unit's kinds, else the default."""
+        if name in ("dble", "dfloat"):
+            return "float64"
+        kind = next(
+            (
+                item.children[1]
+                for item in items
+                if isinstance(item, f03.Actual_Arg_Spec) and str(item.children[0]).lower() == "kind"
+            ),
+            None,
+        )
+        positional = [item for item in items if not isinstance(item, f03.Actual_Arg_Spec)]
+        if kind is None and len(positional) > 1:
+            kind = positional[1]
+        if kind is None:
+            if positional and self.semantics.declared_dtype(positional[0]) in (
+                "float32",
+                "float64",
+            ):
+                return None
+            assumed = {k.lower(): v for k, v in self.kind_map.items()}.get("", "")
+            return assumed if assumed in ("float32", "float64") else "float32"
+        spelling = str(kind).strip().lower()
+        table = {**{k.lower(): v for k, v in self.kind_map.items()}, **self.semantics._kind_map()}
+        literal = {"4": "float32", "8": "float64", "16": "float128"}
+        resolved = table.get(spelling) or literal.get(spelling)
+        return resolved if resolved in ("float32", "float64", "float128") else None
+
+    def _binary128_intrinsic(self, name: str, items: list[Any]) -> str | None:
+        """An intrinsic reference with a binary128 operand, or a conversion to
+        kind 16: computed in binary128 by the gfortran runtime (``_fq_fn``),
+        converted exactly (``_fq``) or rounded once (``_fq_real``)."""
+        positional = [item for item in items if not isinstance(item, f03.Actual_Arg_Spec)]
+        if not positional:
+            return None
+        if name in ("real", "dble", "float", "sngl", "dfloat"):
+            target = self._conversion_dtype(name, items)
+            if target == "float128":
+                return f"_fq({self.render(positional[0])})"
+            if target in ("float32", "float64") and self.binary128_valued(positional[0]):
+                return f"_fq_real({self.render(positional[0])}, np.{target})"
+            return None
+        if name == "nint" and self.binary128_valued(positional[0]):
+            # Into the kind asked for: the 8-byte one is the runtime's own
+            # 64-bit conversion, not the low half of it.
+            wide = self._conversion_kind(name, items) == 8
+            return f"_fq_fn({'nint8' if wide else 'nint'!r}, {self.render(positional[0])})"
+        if name in BINARY128_INTRINSICS and any(self.binary128_valued(i) for i in positional):
+            arguments = ", ".join(self.render(item) for item in positional)
+            return f"_fq_fn({name!r}, {arguments})"
+        return None
+
     def _constant_fold(self, name: str, items: list[Any]) -> str | None:
         """Emit a compile-time fold, when the reference compiler did one."""
         if not self.profile.cfold_mpfr or name not in CONSTANT_FOLDED or not items:
@@ -1696,7 +2784,16 @@ class Expressions:
                     self.actual_argument(formal, item, substitutions)
                     for formal, item in zip(record["args"], items, strict=False)
                 ]
-        if record is not None and function_outputs(record):
+        first = ""
+        if (
+            record is not None
+            and function_outputs(record)
+            and not supplies_outputs(record, supplied_dummies(record, items))
+        ):
+            # Only optional OUT dummies, none of them supplied: the result
+            # is the tuple's first slot, and the reference stays a value.
+            first = "[0]"
+        elif record is not None and function_outputs(record):
             # The callee hands its OUT/INOUT dummies back beside its result,
             # and an expression has nowhere to put them. Only the statement
             # layer, for ``x = f(...)`` as a whole, unpacks that tuple.
@@ -1723,8 +2820,110 @@ class Expressions:
         if record is not None and self._broadcasts(record, items):
             # An ELEMENTAL procedure called with an array actual has to be
             # mapped over it; its body was written at scalar rank.
+            if first:
+                raise NoRule(f"elemental function {name} returns its optional OUT dummies")
             return f"_f_ecall({target}, {', '.join(arguments)})"
-        return f"{target}({', '.join(arguments)})"
+        return f"{target}({', '.join(arguments)}){first}"
+
+    def bound_function(self, obj: Any, method: str, items: list[Any]) -> str:
+        """``obj%method(items)`` as a value: the function the object's
+        declared type binds under ``method``, called with the object at its
+        passed-object dummy (``Semantics.bound_call``).
+
+        The procedure is called the way a plain reference to it would be --
+        bare when it is this module's, through its alias when it is a
+        translated sibling's -- and refused under the same rules: a function
+        that hands OUT/INOUT dummies back is only a whole statement's to
+        unpack, a procedure nothing here translates is not a call.
+        """
+        try:
+            bound = self.semantics.bound_call(obj, method, items)
+        except Unanalyzable as why:
+            raise NoRule(str(why)) from None
+        here = str(self.semantics.module.get("module", "")).lower()
+        remote = None if bound.module == here else self.remotes.get(bound.name)
+        record = bound.record
+        if bound.module == here:
+            record = next(
+                (s for s in self.semantics.module["subprograms"] if s["name"] == bound.name),
+                None,
+            )
+        elif remote is not None:
+            record = self.semantics.procedures.get(remote.name, record)
+        if record is None or (bound.module != here and remote is None):
+            raise NoRule(
+                f"type-bound call {obj}%{method}: {bound.name} of module {bound.module!r} "
+                "is not translated here"
+            )
+        if record.get("kind") != "function":
+            raise NoRule(f"type-bound call {obj}%{method}: {bound.name} is a subroutine")
+        first = ""
+        if function_outputs(record) and not supplies_outputs(
+            record, supplied_dummies(record, items, bound.pass_index)
+        ):
+            first = "[0]"  # the result alone: no OUT dummy supplied
+        elif function_outputs(record):
+            raise NoRule(
+                f"function {bound.name} has OUT/INOUT dummy argument(s) "
+                f"{', '.join(a['name'] for a in function_outputs(record))}, which only a "
+                "whole-statement reference `x = obj%f(...)` can carry back"
+            )
+        if record.get("host_writes"):
+            raise NoRule(
+                f"internal function {bound.name} writes host variable(s) "
+                f"{', '.join(record['host_writes'])}, which a function reference "
+                "cannot carry back"
+            )
+        formals = record["args"]
+        names = [f["name"].lower() for f in formals]
+        slots: list[Any] = [None] * len(formals)
+        open_slots = [at for at in range(len(formals)) if at != bound.pass_index]
+        if bound.pass_index is not None:
+            slots[bound.pass_index] = obj
+        position = 0
+        for item in items:
+            if isinstance(item, (f03.Actual_Arg_Spec, f03.Component_Spec)):
+                keyword = str(item.children[0]).lower()
+                if keyword not in names:
+                    raise NoRule(f"unknown keyword {keyword} in call {bound.name}")
+                slots[names.index(keyword)] = item.children[1]
+            else:
+                if position >= len(open_slots):
+                    raise NoRule(
+                        f"more actuals ({len(items)}) than formals ({len(open_slots)}) "
+                        f"in call {obj}%{method}"
+                    )
+                slots[open_slots[position]] = item
+                position += 1
+        substitutions = self.substitutions(record, slots)
+        arguments: list[str] = []
+        for formal, actual in zip(formals, slots, strict=True):
+            if actual is None:
+                if not formal["optional"]:
+                    raise NoRule(f"missing required actual {formal['name']} in {obj}%{method}")
+                continue
+            rendered = self.actual_argument(formal, actual, substitutions)
+            by_keyword = formal["optional"] or any("=" in a for a in arguments)
+            arguments.append(f"{pysafe(formal['name'])}={rendered}" if by_keyword else rendered)
+        arguments = [
+            *(a for a in arguments if "=" not in a),
+            *(a for a in arguments if "=" in a),
+            *(self.names.symbol(hv) for hv in record.get("host_vars") or ()),
+        ]
+        declared = self.semantics.declared_class_of(obj)
+        if declared is not None:
+            self.dispatch.setdefault(
+                f"{str(obj).lower()}%{method}",
+                f"{bound.module}.{bound.name} (declared type {declared}"
+                + (f", binding of {bound.via}" if bound.via != declared else "")
+                + ")",
+            )
+        target = f"{remote.alias}.{remote.name}" if remote else pysafe(emit_name(record))
+        if self._broadcasts(record, [s for s in slots if s is not None]):
+            if first:
+                raise NoRule(f"elemental function {bound.name} returns its optional OUT dummies")
+            return f"_f_ecall({target}, {', '.join(arguments)})"
+        return f"{target}({', '.join(arguments)}){first}"
 
     def _broadcasts(self, record: dict[str, Any], items: list[Any]) -> bool:
         if not any("ELEMENTAL" in str(p).upper() for p in (record.get("prefixes") or ())):
@@ -1757,15 +2956,31 @@ class Expressions:
         if name in ("lbound", "ubound"):
             return self._bound_inquiry(name, items)
         if name in KIND_INQUIRIES:
-            return self._kind_inquiry(name, items)
+            declared = self._kind_inquiry(name, items)
+            if declared is not None:
+                return declared
         if name in ARRAY_TRANSFORM:
             return self._array_transform(name, items)
         if name in REDUCTIONS:
-            return self._reduction(name, arguments)
+            return self._reduction(name, arguments, items)
+        if name in MODEL_INQUIRIES and items and arguments:
+            # ``epsilon(1._sp)``: the inquiry answers about its argument's
+            # kind, and a real(4) literal renders as a Python float, whose
+            # model is the double's (COSP2's cmp_beta divided by 2.2e-16
+            # instead of 1.1920929e-07). The Fortran kind decides.
+            first = items[0].children[1] if isinstance(items[0], f03.Actual_Arg_Spec) else items[0]
+            if self.float_kind(first) == "float32":
+                arguments = [f"np.float32({arguments[0]})", *arguments[1:]]
 
         try:
+            # A keyword's value ranks like a positional one: ``merge(1, 0,
+            # mask = cloudy > 0)`` is an array merge. (``kind=`` and ``dim=``
+            # are scalars and change nothing.)
             rank = max(
-                (self.semantics.rank(a) for a in items if not isinstance(a, f03.Actual_Arg_Spec)),
+                (
+                    self.semantics.rank(a.children[1] if isinstance(a, f03.Actual_Arg_Spec) else a)
+                    for a in items
+                ),
                 default=0,
             )
         except Unanalyzable:
@@ -1777,22 +2992,28 @@ class Expressions:
             # with source one module over never got the chance to resolve.
             rank = 0
 
+        if name in COMPLEX_LIBM and any(
+            self.semantics.is_complex(a) for a in items if not isinstance(a, f03.Actual_Arg_Spec)
+        ):
+            # ``sin(x)`` of a complex x (CARMA's besseljy: ``XI * SIN(X)``,
+            # ``EXP(CI * X)``): the scalar spelling is ``math.sin``, which takes
+            # NumPy's complex scalar as its real part (a ComplexWarning, no
+            # error); NumPy's complex ufunc is libm's csin, as gfortran's call.
+            return f"np.{name}({', '.join(_without_kind(name, arguments))})"
         if name in INTEGER_CONVERSIONS:
             return self._integer_conversion(name, items, arguments, rank)
-        mapped = rank > 0 and not self._substring_rank(items)
-        if name in BIT_INTRINSICS:
-            arguments = self._bit_arguments(name, items, arguments)
-            if mapped:
-                return f"_f_ecall({self.scalar_table[name]}, {', '.join(arguments)})"
-            return f"{self.scalar_table[name]}({', '.join(arguments)})"
-        if mapped and name in MAPPED_OVER_ARRAYS and name not in self.array_table:
-            # A scalar-only spelling handed an array: ``math.tan`` of one
-            # raises, ``_f_mod`` of one calls ``int`` on it (FNP-D0036). The
-            # scalar translation runs per element instead, which keeps the
-            # libm call the reference makes, the way an ELEMENTAL
-            # procedure's body is mapped over its actuals.
-            values = _without_kind(name, arguments)
-            return f"_f_ecall({self.scalar_table[name]}, {', '.join(values)})"
+        if name in BIT_WIDTH_INTRINSICS:
+            # The operand's declared KIND is the width the bits live in: a
+            # scalar of the kind is a Python int, which has none of its own.
+            operands = items[:1] if name == "ishft" else items[:2]
+            values = [i.children[1] if isinstance(i, f03.Actual_Arg_Spec) else i for i in operands]
+            widths = [
+                b
+                for b in (self._integer_width(v) or self.semantics.integer_bits(v) for v in values)
+                if b
+            ]
+            if widths:
+                arguments = [*arguments, f"bits={max(widths)}"]
         if rank > 0:
             return self._over_arrays(name, arguments)
         return self._over_scalars(name, arguments)
@@ -1815,53 +3036,23 @@ class Expressions:
     def _integer_conversion(
         self, name: str, items: list[Any], arguments: list[str], rank: int
     ) -> str:
-        """``INT``/``NINT`` into the INTEGER kind the source asked for.
+        """``INT``/``NINT``/``FLOOR``/``CEILING`` into the INTEGER kind the
+        source asked for.
 
         ``_without_kind`` drops a conversion's KIND, which for a REAL result
         is the double this translation computes in anyway. For an INTEGER
-        one it is the *range*: ``k8 = int(x, kind=8)`` of 3.0d10 is
-        30000000000 in Fortran, and ``_f_int(x)`` -- a default-kind
-        conversion -- answered the int32 edge, -2147483648 (FNP-D0005). So
-        the kind is read, and a 64-bit one handed on; the default kind
-        keeps the spelling it always had. A kind this cannot resolve to 4
-        or 8 is refused rather than guessed at, because a guess is exactly
-        the defect.
-
-        ``FLOOR`` and ``CEILING`` the same over an array, whose spelling
-        converted into int32 whatever the KIND. A scalar one is
-        ``math.floor``, an unbounded Python int that holds an 8-byte result
-        already, so it keeps its spelling.
-        """
+        one it is the *range*: ``nint(x, kind=8)`` of 3.0d10 is 30000000000,
+        and the default-kind ``_f_nint(x)`` answered the low half of it (an
+        int32, which a caller's int64 store then widened as such). So the
+        kind is read and a 64-bit one handed on; the default kind keeps the
+        spelling it always had. A kind that is not 4 or 8 -- or that nothing
+        here can evaluate -- is refused rather than guessed at."""
         kind = self._conversion_kind(name, items)
         values = _without_kind(name, arguments)
         table = self.array_table if rank > 0 and name in self.array_table else self.scalar_table
-        if kind == 8 and table[name].startswith("_f_"):
+        if kind == 8:
             values = [*values, "8"]
         return f"{table[name]}({', '.join(values)})"
-
-    def _bit_arguments(self, name: str, items: list[Any], arguments: list[str]) -> list[str]:
-        """``IAND``/``IOR``/``IEOR``/``ISHFT`` within the operands' KIND.
-
-        The runtime reads the width off a NumPy dtype, and a literal or a
-        Python int has none, so the operation went unbounded:
-        ``ishft(1, 31)`` is -2147483648 in a default INTEGER and came out
-        2147483648 (FNP-D0009). The width is the declared kind's, known
-        here, so it is passed; an operand whose kind this cannot read
-        leaves the runtime's dtype reading as it was.
-        """
-        values = [
-            item.children[1]
-            if isinstance(item, (f03.Actual_Arg_Spec, f03.Component_Spec))
-            else item
-            for item in items
-        ]
-        operands = values[:1] if name == "ishft" else values
-        widths = [self._integer_width(v) for v in operands]
-        known = [w for w in widths if w is not None]
-        if not known:
-            return arguments
-        keywords = any(isinstance(i, (f03.Actual_Arg_Spec, f03.Component_Spec)) for i in items)
-        return [*arguments, f"bits={max(known)}" if keywords else str(max(known))]
 
     def _integer_width(self, node: Any) -> int | None:
         """An integer expression's KIND in bits, where its declaration or its
@@ -1881,7 +3072,7 @@ class Expressions:
             items = _items(node.children[1])
             if called in INTEGER_CONVERSIONS:
                 return 64 if self._conversion_kind(called, items) == 8 else 32
-            if called in BIT_INTRINSICS:
+            if called in BIT_WIDTH_INTRINSICS:
                 inner = [self._integer_width(i) for i in items[: 1 if called == "ishft" else 2]]
                 known = [w for w in inner if w is not None]
                 return max(known) if known else None
@@ -1891,54 +3082,6 @@ class Expressions:
             left, right = self._integer_width(children[0]), self._integer_width(children[2])
             return max(left, right) if left is not None and right is not None else None
         return {"int32": 32, "int64": 64}.get(self.inquiry_dtype(node) or "")
-
-    def _conversion_kind(self, name: str, items: list[Any]) -> int | None:
-        """The KIND an ``INT``/``NINT`` asks for, as the number it is.
-
-        ``None`` for no KIND, which is the default. 4 or 8 otherwise -- the
-        two INTEGER kinds ``_f_int`` spells -- and a refusal for a kind that
-        is neither, or that nothing here can evaluate.
-        """
-        node = None
-        for at, item in enumerate(items):
-            if isinstance(item, (f03.Actual_Arg_Spec, f03.Component_Spec)):
-                if str(item.children[0]).lower() == "kind":
-                    node = item.children[1]
-            elif at == 1:
-                node = item
-        if node is None:
-            return None
-        value = self._kind_value(node)
-        if value not in (4, 8):
-            raise NoRule(
-                f"{name} with KIND {node}: "
-                + ("not a kind this translation can evaluate" if value is None else f"kind {value}")
-                + "; only the 4- and 8-byte INTEGER kinds are spelled"
-            )
-        return value
-
-    def _kind_value(self, node: Any) -> int | None:
-        """A KIND expression's value, or ``None`` where this cannot tell.
-
-        A literal is its value, a kind parameter what ``_kind_named`` reads
-        it as, and ``selected_int_kind(r)`` with a literal range the kind
-        gfortran gives -- 2 for ``r = 4``, which the frontend's "int32
-        unless it needs int64" is not.
-        """
-        while isinstance(node, f03.Parenthesis):
-            node = node.children[1]
-        if isinstance(node, f03.Int_Literal_Constant):
-            return int(str(node).split("_")[0])
-        if isinstance(node, f03.Name):
-            return self._kind_named(str(node).lower())
-        if isinstance(node, (f03.Intrinsic_Function_Reference, f03.Part_Ref)):
-            called = str(node.children[0]).lower()
-            items = _items(node.children[1])
-            if called == "selected_int_kind" and len(items) == 1:
-                digits = self.semantics.integer_literal(items[0])
-                if digits is not None:
-                    return _selected_int_kind(digits)
-        return None
 
     def _kind_named(self, name: str, depth: int = 4) -> int | None:
         """The kind a kind parameter names, or ``None`` where this cannot tell.
@@ -1976,7 +3119,7 @@ class Expressions:
                 return aliased
         return KIND_BYTES.get(self.kind_map.get(name, ""))
 
-    def _kind_inquiry(self, name: str, items: list[Any]) -> str:
+    def _kind_inquiry(self, name: str, items: list[Any]) -> str | None:
         """``KIND``, ``HUGE``, ``TINY``, ``EPSILON``, ``PRECISION``: facts
         about the argument's *declared* kind, answered from the declaration.
 
@@ -1989,7 +3132,8 @@ class Expressions:
         a translation-time fact, so it is passed -- ``_f_huge(k8,
         'int64')`` -- and the argument stays in the call because the source
         reads it. A kind this cannot resolve, and an argument the inquiry
-        does not take, are refused.
+        does not take, are refused. ``None`` for a binary128 argument, whose
+        value carries its own model.
         """
         values = [
             item.children[1]
@@ -2000,6 +3144,10 @@ class Expressions:
         if len(values) != 1:
             raise NoRule(f"{name} takes one argument")
         dtype = self.inquiry_dtype(values[0])
+        if dtype is None and self.float_kind(values[0]) in ("float32", "float64", "float128"):
+            dtype = self.float_kind(values[0])  # a computed argument's, by promotion
+        if dtype == "float128":
+            return None
         if dtype is None:
             raise NoRule(f"{name}({values[0]}): the argument's kind is not one this resolves")
         if dtype not in KIND_INQUIRIES[name]:
@@ -2101,20 +3249,6 @@ class Expressions:
             return int(suffix)
         return self._kind_named(suffix) or 0
 
-    def _present(self, argument: str) -> str:
-        """``present(x)``: a sentinel for an optional output, ``is not None``
-        for everything else.
-
-        An optional *output* cannot be spelled ``is None`` on the target side,
-        because its value is always in the return tuple; the caller says
-        whether it wanted it, and the callee reads that back.
-        """
-        name = argument.lower()
-        for declared in self.semantics.subprogram["args"]:
-            if declared["name"] == name and declared["optional"] and declared["intent"] == "OUT":
-                return f"want_{name}"
-        return f"({argument} is not None)"
-
     def _bound_inquiry(self, name: str, items: list[Any]) -> str:
         """``LBOUND``/``UBOUND``: the bounds the subscripts are shifted by.
 
@@ -2189,208 +3323,6 @@ class Expressions:
             )
         return [_axis_origin(dims, axis) for axis in range(len(dims))] if dims else None
 
-    def _reduction(self, name: str, arguments: list[str]) -> str:
-        if len(arguments) == 2 and arguments[1].startswith("dim="):
-            arguments = [arguments[0], arguments[1][len("dim=") :]]
-        if any("=" in a.split("(")[0] for a in arguments):
-            raise NoRule(f"{name} with a dim= or mask= keyword")
-        collapses_an_axis = len(arguments) == 2 and name not in ("dot_product", "matmul")
-        if collapses_an_axis:
-            # Fortran's DIM is 1-based and names a dimension; an axis is 0-based.
-            return self.axis_reduction(REDUCTIONS[name], arguments[0], arguments[1])
-        if name == "sum" and len(arguments) == 1:
-            # Whole-array SUM folds left to right; np.sum is pairwise and
-            # rounds an ULP off. The runtime shim accumulates in order, the
-            # way DOT_PRODUCT already does and for the same reason.
-            return f"_f_vsum({arguments[0]})"
-        return f"{REDUCTIONS[name]}({', '.join(arguments)})"
-
-    def axis_reduction(self, spelling: str, array: str, dimension: str) -> str:
-        """A reduction that collapses the axis Fortran's DIM names."""
-        return f"{spelling}({array}, axis=({dimension}) - 1)"
-
-    def _over_arrays(self, name: str, arguments: list[str]) -> str:
-        if name == "merge":
-            if len(arguments) != 3:
-                raise NoRule("merge with keyword or missing arguments")
-            return f"np.where({arguments[2]}, {arguments[0]}, {arguments[1]})"
-        if name in ("max", "min") and len(arguments) > 2:
-            # Fortran folds left: min(a, b, c) is min(min(a, b), c). Folding
-            # the other way changes which NaN survives.
-            folded = arguments[0]
-            for argument in arguments[1:]:
-                folded = f"{self.array_table[name]}({folded}, {argument})"
-            return folded
-        complex_spelled = self._complex_conversion(name, arguments)
-        if complex_spelled is not None:
-            return complex_spelled
-        if name in ELEMENTAL_ARRAY:
-            arguments = _without_kind(name, arguments)
-            return f"{self.array_table[name]}({', '.join(arguments)})"
-        if name in REDUCTIONS:
-            return self._reduction(name, arguments)
-        if name in ELEMENTAL_SCALAR:
-            # An intrinsic with no vector spelling keeps its scalar one, as
-            # the pipeline's rank>0 branch falls back to its scalar map.
-            # Without this, ``index(letters, s(i:i))`` -- a substring actual
-            # ranks as a section -- reached the subscript fallback and came
-            # out ``index[letters - 1, ...]``: runnable, wrong, mechanical.
-            arguments = _without_kind(name, arguments)
-            return f"{self.scalar_table[name]}({', '.join(arguments)})"
-        raise UnknownReference(name)
-
-    def _complex_conversion(self, name: str, arguments: list[str]) -> str | None:
-        """``cmplx`` and the real part of a complex, spelled at their kind.
-
-        ``cmplx(x, kind = k)`` is ``np.complex128(x)`` (``np.complex64`` for
-        a single kind): NumPy's scalar constructors take arrays too, where
-        Python's ``complex`` -- the table's old spelling -- takes neither an
-        array nor a kind. The kind is read through the unit's kind map; a
-        ``cmplx`` without one is the default complex, single precision like
-        the default real, which no source in the corpus means, so it is
-        refused rather than guessed, as is a kind the map does not know and
-        the two-part form ``cmplx(x, y)``.
-
-        ``real(z)`` / ``dble(z)`` of a name declared complex is its real
-        part, ``np.real``, and nothing more: the part already has the
-        complex's real kind, and ``np.float64`` of a complex array discards
-        the imaginary part behind a warning, of a complex scalar is a
-        TypeError, and of a traced value cannot lower. A conversion of
-        anything not declared complex is untouched here.
-        """
-        if name == "cmplx":
-            values = [a for a in arguments if "kind=" not in a.lower()]
-            kinds = [a for a in arguments if "kind=" in a.lower()]
-            if not kinds and len(values) == 3:
-                values, kinds = values[:2], values[2:]
-            if len(values) != 1:
-                raise NoRule("cmplx(x, y): the two-part form is not spelled; cmplx(x, kind=k) is")
-            if not kinds:
-                raise NoRule("cmplx without a kind is the default (single) complex; say the kind")
-            dtype = self._kind_dtype(kinds[0])
-            if dtype is None:
-                raise NoRule(f"cmplx: kind {kinds[0]!r} names no real kind this unit knows")
-            return f"np.{ {'float64': 'complex128', 'float32': 'complex64'}[dtype] }({values[0]})"
-        if name in ("real", "dble", "float") and arguments:
-            leading = _LEADING_NAME.match(arguments[0])
-            declared = self.semantics.declaration(leading.group(1)) if leading else None
-            if declared is None or not str(declared.get("dtype", "")).startswith("complex"):
-                return None
-            return f"np.real({arguments[0]})"
-        return None
-
-    def _kind_dtype(self, text: str) -> str | None:
-        """``kind=core_rknd`` / ``core_rknd`` / ``8`` -> ``float64``, or None."""
-        token = text.split("=", 1)[1] if "=" in text else text
-        token = token.strip().strip("()").split(".")[-1].strip().lower()
-        if token.startswith("i_") and token[2:].isdigit():
-            # An integer literal as this backend spells it (``I_8``).
-            token = token[2:]
-        if token.isdigit():
-            return {"8": "float64", "4": "float32"}.get(token)
-        return self.kind_map.get(token)
-
-    def _over_scalars(self, name: str, arguments: list[str]) -> str:
-        if name == "merge":
-            if len(arguments) != 3:
-                raise NoRule("merge with keyword or missing arguments")
-            # Fortran evaluates both branches. Safe as a conditional only
-            # because expressions that reach here are pure.
-            return f"(({arguments[0]}) if ({arguments[2]}) else ({arguments[1]}))"
-        complex_spelled = self._complex_conversion(name, arguments)
-        if complex_spelled is not None:
-            return complex_spelled
-        if name in ELEMENTAL_SCALAR:
-            arguments = _without_kind(name, arguments)
-            if self.elemental and name in ("exp", "log", "log10"):
-                # An elemental body is written at scalar rank and runs over
-                # arrays: math.* would reject one and np.* is an ULP off libm.
-                return f"{self.array_table[name]}({', '.join(arguments)})"
-            return f"{self.scalar_table[name]}({', '.join(arguments)})"
-        raise UnknownReference(name)
-
-    def _array_transform(self, name: str, items: list[Any]) -> str:
-        positional, keyword = [], {}
-        for item in items:
-            if isinstance(item, f03.Actual_Arg_Spec):
-                keyword[str(item.children[0]).lower()] = self.render(item.children[1])
-            else:
-                positional.append(self.render(item))
-
-        def argument(index: int, key: str) -> str | None:
-            if key in keyword:
-                return keyword[key]
-            return positional[index] if len(positional) > index else None
-
-        def node(index: int, key: str) -> Any:
-            """The source node ``argument`` rendered, for asking its rank."""
-            for item in items:
-                if isinstance(item, f03.Actual_Arg_Spec) and str(item.children[0]).lower() == key:
-                    return item.children[1]
-            values = [item for item in items if not isinstance(item, f03.Actual_Arg_Spec)]
-            return values[index] if len(values) > index else None
-
-        if name == "transpose":
-            return f"np.asfortranarray({positional[0]}.T)"
-        if name == "matmul":
-            return f"np.matmul({positional[0]}, {positional[1]})"
-        if name == "reshape":
-            return self._reshape(items, argument)
-        if name == "spread":
-            source, dim, copies = argument(0, "source"), argument(1, "dim"), argument(2, "ncopies")
-            if source is None or dim is None or copies is None:
-                raise NoRule("spread with missing arguments")
-            return f"np.repeat(np.expand_dims({source}, ({dim}) - 1), {copies}, axis=({dim}) - 1)"
-        if name == "pack":
-            array, mask, vector = argument(0, "array"), argument(1, "mask"), argument(2, "vector")
-            if array is None or mask is None:
-                raise NoRule("pack without an array or a mask")
-            if vector is None and self._ranked(node(0, "array"), node(1, "mask")) == 1:
-                # Boolean indexing is PACK only here: it walks the selected
-                # elements in row-major order, which is array element order
-                # at rank 1 alone.
-                return f"({array})[({mask})]"
-            # A rank-2 array packed by boolean indexing came out by rows --
-            # 1 3 2 4 where Fortran packs 1 2 3 4 -- and VECTOR, which
-            # sizes the result and supplies its tail, was dropped
-            # (FNP-D0041, FNP-D0018). The runtime gathers column-major.
-            tail = f", vector={vector}" if vector is not None else ""
-            return f"_f_pack({array}, {mask}{tail})"
-        if name == "unpack":
-            mask, field_ = argument(1, "mask"), argument(2, "field")
-            if mask is None or field_ is None:
-                raise NoRule("unpack with missing arguments")
-            return f"_f_unpack({positional[0]}, {mask}, {field_})"
-        if name == "cshift":
-            shift = argument(1, "shift")
-            if shift is None:
-                raise NoRule("cshift without a shift")
-            dim = argument(2, "dim") or "1"
-            return f"np.roll({positional[0]}, -({shift}), axis=({dim}) - 1)"
-        if name == "eoshift":
-            shift = argument(1, "shift")
-            if shift is None:
-                raise NoRule("eoshift without a shift")
-            dim = argument(3, "dim") or "1"
-            # EOSHIFT(ARRAY, SHIFT [, BOUNDARY, DIM]): the third argument is
-            # what fills the vacated end. Dropped, ``eoshift(a, 1, -1d0)``
-            # filled it with zero (FNP-D0019).
-            boundary = argument(2, "boundary")
-            fill = f", boundary={boundary}" if boundary is not None else ""
-            return f"_f_eoshift({positional[0]}, {shift}, axis=({dim}) - 1{fill})"
-        if name in ("maxloc", "minloc"):
-            return self._locate(name, items, positional, keyword)
-        raise NoRule(f"unhandled array transform {name!r}")
-
-    def _ranked(self, *nodes: Any) -> int | None:
-        """The one rank every node has, or ``None`` when they differ or one
-        of them the semantics cannot rank."""
-        try:
-            ranks = {self.semantics.rank(n) for n in nodes if n is not None}
-        except REFUSED:
-            return None
-        return ranks.pop() if len(ranks) == 1 and None not in nodes else None
-
     def _reshape(self, items: list[Any], argument: Any) -> str:
         """``RESHAPE(source, shape [, pad] [, order])``.
 
@@ -2449,6 +3381,370 @@ class Expressions:
             size *= max(high - low + 1, 0)
         return size
 
+    def _conversion_kind(self, name: str, items: list[Any]) -> int | None:
+        """The KIND an integer conversion asks for, as the number it is:
+        ``None`` for none (the default), else 4 or 8; any other is refused."""
+        node = None
+        for at, item in enumerate(items):
+            if isinstance(item, (f03.Actual_Arg_Spec, f03.Component_Spec)):
+                if str(item.children[0]).lower() == "kind":
+                    node = item.children[1]
+            elif at == 1:
+                node = item
+        if node is None:
+            return None
+        value = self._kind_value(node)
+        if value not in (4, 8):
+            raise NoRule(
+                f"{name} with KIND {node}: "
+                + ("not a kind this translation can evaluate" if value is None else f"kind {value}")
+                + "; only the 4- and 8-byte INTEGER kinds are spelled"
+            )
+        return value
+
+    def _kind_value(self, node: Any) -> int | None:
+        """A KIND expression's value, or ``None`` where this cannot tell.
+
+        A literal is its value, a kind parameter what ``_kind_named`` reads
+        it as, and ``selected_int_kind(r)`` with a literal range the kind
+        gfortran gives -- 2 for ``r = 4``, which the frontend's "int32
+        unless it needs int64" is not.
+        """
+        while isinstance(node, f03.Parenthesis):
+            node = node.children[1]
+        if isinstance(node, f03.Int_Literal_Constant):
+            return int(str(node).split("_")[0])
+        if isinstance(node, f03.Name):
+            return self._kind_named(str(node).lower())
+        if isinstance(node, (f03.Intrinsic_Function_Reference, f03.Part_Ref)):
+            called = str(node.children[0]).lower()
+            items = _items(node.children[1])
+            if called == "selected_int_kind" and len(items) == 1:
+                digits = self.semantics.integer_literal(items[0])
+                if digits is not None:
+                    return _selected_int_kind(digits)
+        return None
+
+    def _present(self, argument: str) -> str:
+        """``present(x)``: a sentinel for an optional output, ``is not None``
+        for everything else.
+
+        An optional *output* cannot be spelled ``is None`` on the target side,
+        because its value is always in the return tuple; the caller says
+        whether it wanted it, and the callee reads that back.
+        """
+        name = argument.lower()
+        for declared in self.semantics.subprogram["args"]:
+            if declared["name"] == name and declared["optional"] and declared["intent"] == "OUT":
+                return f"want_{name}"
+        return f"({argument} is not None)"
+
+    def _reduction(self, name: str, arguments: list[str], items: list[Any] | None = None) -> str:
+        """A reduction, its ``dim=`` and ``mask=`` by keyword or position.
+
+        ``dim`` is 1-based and names a dimension; NumPy's ``axis`` is 0-based
+        on the same Fortran-ordered view, so ``dim = d`` is ``axis = d - 1``.
+        ``mask`` selects: the unselected elements are replaced by the
+        operation's identity (0 for SUM, 1 for PRODUCT) ahead of the same
+        ordered fold, which keeps element order -- a boolean index would
+        return them row-major; MAXVAL/MINVAL go through a shim that answers
+        -HUGE/+HUGE where nothing is selected, as Fortran does. A ``kind``
+        is dropped. ``sum(a, m)`` with a logical second positional is the
+        ``SUM(ARRAY, MASK)`` form.
+        """
+        dummies = REDUCTION_DUMMIES.get(name, ())
+        if not dummies:
+            return f"{REDUCTIONS[name]}({', '.join(arguments)})"
+        positional, keyword = _split_keywords(arguments, dummies)
+        if len(positional) > len(dummies):
+            raise NoRule(f"{name} with more arguments than it takes")
+        array = keyword.get(dummies[0], positional[0] if positional else None)
+        if array is None:
+            raise NoRule(f"{name} without its {dummies[0]} argument")
+        dim = keyword.get("dim", positional[1] if len(positional) > 1 else None)
+        mask = keyword.get("mask", positional[2] if len(positional) > 2 else None)
+        if (
+            dim is not None
+            and mask is None
+            and "mask" in dummies
+            and items is not None
+            and len(positional) == 2
+            and "dim" not in keyword
+            and self._second_positional_is_logical(items)
+        ):
+            dim, mask = None, dim
+        if mask is not None and "mask" not in dummies:
+            raise NoRule(f"{name} with a mask= keyword it does not take")
+        if mask is not None:
+            return self._masked_reduction(name, array, mask, dim)
+        if dim is not None:
+            # Fortran's DIM is 1-based and names a dimension; an axis is 0-based.
+            return self.axis_reduction(REDUCTIONS[name], array, dim)
+        if name == "sum":
+            # Whole-array SUM folds left to right; np.sum is pairwise and
+            # rounds differently. The runtime shim accumulates in order, the
+            # way DOT_PRODUCT already does and for the same reason.
+            return f"_f_vsum({array})"
+        return f"{REDUCTIONS[name]}({array})"
+
+    def _second_positional_is_logical(self, items: list[Any]) -> bool:
+        """``sum(a, m)``: whether the second positional actual is LOGICAL,
+        which makes it the mask rather than the dimension."""
+        positional = [i for i in items if not isinstance(i, f03.Actual_Arg_Spec)]
+        try:
+            return len(positional) > 1 and self.semantics.is_logical_or_character(positional[1])
+        except Unanalyzable:
+            return False
+
+    def _masked_reduction(self, name: str, array: str, mask: str, dim: str | None) -> str:
+        axis = f", axis=({dim}) - 1" if dim is not None else ""
+        if name == "sum":
+            return f"_f_vsum(np.where({mask}, {array}, 0){axis})"
+        if name == "product":
+            return f"np.prod(np.where({mask}, {array}, 1){axis})"
+        if name in ("maxval", "minval"):
+            return f"_f_{name}({array}, {mask}{axis})"
+        raise NoRule(f"{name} with a mask")
+
+    def axis_reduction(self, spelling: str, array: str, dimension: str) -> str:
+        """A reduction that collapses the axis Fortran's DIM names."""
+        return f"{spelling}({array}, axis=({dimension}) - 1)"
+
+    def _over_arrays(self, name: str, arguments: list[str]) -> str:
+        if name == "merge":
+            tsource, fsource, mask = self._merge_arguments(arguments)
+            return f"np.where({mask}, {tsource}, {fsource})"
+        if name in ("max", "min") and len(arguments) > 2:
+            # Fortran folds left: min(a, b, c) is min(min(a, b), c). Folding
+            # the other way changes which NaN survives.
+            folded = arguments[0]
+            for argument in arguments[1:]:
+                folded = f"{self.array_table[name]}({folded}, {argument})"
+            return folded
+        complex_spelled = self._complex_conversion(name, arguments, arrays=True)
+        if complex_spelled is not None:
+            return complex_spelled
+        if name in ELEMENTAL_ARRAY:
+            arguments = _without_kind(name, arguments)
+            return f"{self.array_table[name]}({', '.join(arguments)})"
+        if name in REDUCTIONS:
+            return self._reduction(name, arguments)
+        if name in ELEMENTAL_SCALAR:
+            # An intrinsic with no vector spelling keeps its scalar one, as
+            # the pipeline's rank>0 branch falls back to its scalar map.
+            # Without this, ``index(letters, s(i:i))`` -- a substring actual
+            # ranks as a section -- reached the subscript fallback and came
+            # out ``index[letters - 1, ...]``: runnable, wrong, mechanical.
+            arguments = _without_kind(name, arguments)
+            if name in MAPPED_OVER_ARRAYS:
+                # ``math.tan`` of an array raises, ``_f_mod`` of one calls
+                # ``int`` on it (FNP-D0036): the scalar translation runs per
+                # element, which keeps the libm call the reference makes.
+                return f"_f_ecall({self.scalar_table[name]}, {', '.join(arguments)})"
+            return f"{self.scalar_table[name]}({', '.join(arguments)})"
+        raise UnknownReference(name)
+
+    @staticmethod
+    def _merge_arguments(arguments: list[str]) -> tuple[str, str, str]:
+        """``merge``'s ``(tsource, fsource, mask)``, by position or keyword.
+
+        COSP's ``merge(1, 0, mask = ...)`` reached the scalar spelling with
+        its keyword intact and came out ``if (mask=(...))`` -- a file that
+        did not parse. A keyword names the dummy it stands for, so the three
+        are taken by name where given and by position where not; anything
+        missing or unknown is refused.
+        """
+        positional, keyword = _split_keywords(arguments, ("tsource", "fsource", "mask"))
+        taken = []
+        for at, dummy in enumerate(("tsource", "fsource", "mask")):
+            value = keyword.get(dummy, positional[at] if len(positional) > at else None)
+            if value is None:
+                raise NoRule(f"merge without its {dummy} argument")
+            taken.append(value)
+        if len(positional) + len(keyword) != 3:
+            raise NoRule("merge with an argument it does not take")
+        return taken[0], taken[1], taken[2]
+
+    def _complex_conversion(
+        self, name: str, arguments: list[str], arrays: bool = False
+    ) -> str | None:
+        """``cmplx`` and the real part of a complex, spelled at their kind.
+
+        ``cmplx(x, kind = k)`` is ``np.complex128(x)`` (``np.complex64`` for
+        a single kind): NumPy's scalar constructors take arrays too, where
+        Python's ``complex`` -- the table's old spelling -- takes neither an
+        array nor a kind. The kind is read through the unit's kind map; a
+        one-part ``cmplx`` without one is the default complex, single
+        precision like the default real, which no source in the corpus
+        means, so it is refused rather than guessed, as is a kind the map
+        does not know.
+
+        The two-part form ``cmplx(x, y [, kind])`` -- CARMA's Mie kernels,
+        COSP's optics -- is the complex whose parts are ``x`` and ``y`` at
+        the kind: ``np.complex128(complex(x, y))`` for scalars, the same
+        spelling the constants folder gives a two-part literal, and the
+        ``_f_cmplx`` shim over arrays, which places the parts rather than
+        forming ``x + 1j * y`` (that turns a ``-0.0`` part into ``+0.0`` and
+        an infinite one into NaN). Without a kind the parts are rounded to
+        the default complex, as the compiler rounds them; the value then
+        widens on assignment exactly as it does in Fortran.
+
+        ``real(z)`` / ``dble(z)`` of a name declared complex is its real
+        part, ``np.real``, and nothing more: the part already has the
+        complex's real kind, and ``np.float64`` of a complex array discards
+        the imaginary part behind a warning, of a complex scalar is a
+        TypeError, and of a traced value cannot lower. A conversion of
+        anything not declared complex is untouched here.
+        """
+        if name == "cmplx":
+            values = [a for a in arguments if "kind=" not in a.lower()]
+            kinds = [a for a in arguments if "kind=" in a.lower()]
+            if not kinds and len(values) == 3:
+                values, kinds = values[:2], values[2:]
+            if len(values) not in (1, 2):
+                raise NoRule("cmplx with no argument or more than a kind can follow")
+            if len(values) == 2:
+                if kinds:
+                    dtype = self._kind_dtype(kinds[0])
+                    if dtype is None:
+                        raise NoRule(f"cmplx: kind {kinds[0]!r} names no real kind this unit knows")
+                else:
+                    dtype = "float32"
+                spelled = {"float64": "np.complex128", "float32": "np.complex64"}[dtype]
+                if arrays:
+                    return f"_f_cmplx({values[0]}, {values[1]}, {spelled})"
+                return f"{spelled}(complex({values[0]}, {values[1]}))"
+            if not kinds:
+                raise NoRule("cmplx without a kind is the default (single) complex; say the kind")
+            dtype = self._kind_dtype(kinds[0])
+            if dtype is None:
+                raise NoRule(f"cmplx: kind {kinds[0]!r} names no real kind this unit knows")
+            return f"np.{ {'float64': 'complex128', 'float32': 'complex64'}[dtype] }({values[0]})"
+        if name in ("real", "dble", "float") and arguments:
+            leading = _LEADING_NAME.match(arguments[0])
+            declared = self.semantics.declaration(leading.group(1)) if leading else None
+            if declared is None or not str(declared.get("dtype", "")).startswith("complex"):
+                return None
+            return f"np.real({arguments[0]})"
+        return None
+
+    def _kind_dtype(self, text: str) -> str | None:
+        """``kind=core_rknd`` / ``core_rknd`` / ``8`` -> ``float64``, or None."""
+        token = text.split("=", 1)[1] if "=" in text else text
+        token = token.strip().strip("()").split(".")[-1].strip().lower()
+        if token.startswith("i_") and token[2:].isdigit():
+            # An integer literal as this backend spells it (``I_8``).
+            token = token[2:]
+        if token.isdigit():
+            return {"8": "float64", "4": "float32"}.get(token)
+        return self.kind_map.get(token)
+
+    def _over_scalars(self, name: str, arguments: list[str]) -> str:
+        if name == "merge":
+            tsource, fsource, mask = self._merge_arguments(arguments)
+            # Fortran evaluates both branches. Safe as a conditional only
+            # because expressions that reach here are pure.
+            return f"(({tsource}) if ({mask}) else ({fsource}))"
+        complex_spelled = self._complex_conversion(name, arguments)
+        if complex_spelled is not None:
+            return complex_spelled
+        if name in ELEMENTAL_SCALAR:
+            arguments = _without_kind(name, arguments)
+            if self.elemental and name in ("exp", "log", "log10"):
+                # An elemental body is written at scalar rank and runs over
+                # arrays: math.* would reject one and np.* is an ULP off libm.
+                return f"{self.array_table[name]}({', '.join(arguments)})"
+            return f"{self.scalar_table[name]}({', '.join(arguments)})"
+        raise UnknownReference(name)
+
+    def _array_transform(self, name: str, items: list[Any]) -> str:
+        positional, keyword = [], {}
+        for item in items:
+            if isinstance(item, f03.Actual_Arg_Spec):
+                keyword[str(item.children[0]).lower()] = self.render(item.children[1])
+            else:
+                positional.append(self.render(item))
+
+        def argument(index: int, key: str) -> str | None:
+            if key in keyword:
+                return keyword[key]
+            return positional[index] if len(positional) > index else None
+
+        def node(index: int, key: str) -> Any:
+            """The source node ``argument`` rendered, for asking its rank."""
+            for item in items:
+                if isinstance(item, f03.Actual_Arg_Spec) and str(item.children[0]).lower() == key:
+                    return item.children[1]
+            values = [item for item in items if not isinstance(item, f03.Actual_Arg_Spec)]
+            return values[index] if len(values) > index else None
+
+        if name == "transpose":
+            return f"np.asfortranarray({positional[0]}.T)"
+        if name == "matmul":
+            return f"np.matmul({positional[0]}, {positional[1]})"
+        if name == "reshape":
+            # ``reshape(source=..., shape=...)``: the keywords are the
+            # positions' names (OPTICS_LIB's ``tabimt``); PAD and ORDER change
+            # the result and have no spelling here
+            source, shape = argument(0, "source"), argument(1, "shape")
+            if source is None or shape is None:
+                raise NoRule("reshape without a source or a shape")
+            return self._reshape(items, argument)
+        if name == "spread":
+            source, dim, copies = argument(0, "source"), argument(1, "dim"), argument(2, "ncopies")
+            if source is None or dim is None or copies is None:
+                raise NoRule("spread with missing arguments")
+            return f"np.repeat(np.expand_dims({source}, ({dim}) - 1), {copies}, axis=({dim}) - 1)"
+        if name == "pack":
+            array, mask, vector = argument(0, "array"), argument(1, "mask"), argument(2, "vector")
+            if array is None or mask is None:
+                raise NoRule("pack without an array or a mask")
+            if vector is None and self._ranked(node(0, "array"), node(1, "mask")) == 1:
+                # Boolean indexing is PACK only here: it walks the selected
+                # elements in row-major order, which is array element order
+                # at rank 1 alone.
+                return f"({array})[({mask})]"
+            # A rank-2 array packed by boolean indexing came out by rows --
+            # 1 3 2 4 where Fortran packs 1 2 3 4 -- and VECTOR, which
+            # sizes the result and supplies its tail, was dropped
+            # (FNP-D0041, FNP-D0018). The runtime gathers column-major.
+            tail = f", vector={vector}" if vector is not None else ""
+            return f"_f_pack({array}, {mask}{tail})"
+        if name == "unpack":
+            mask, field_ = argument(1, "mask"), argument(2, "field")
+            if mask is None or field_ is None:
+                raise NoRule("unpack with missing arguments")
+            return f"_f_unpack({positional[0]}, {mask}, {field_})"
+        if name == "cshift":
+            shift = argument(1, "shift")
+            if shift is None:
+                raise NoRule("cshift without a shift")
+            dim = argument(2, "dim") or "1"
+            return f"np.roll({positional[0]}, -({shift}), axis=({dim}) - 1)"
+        if name == "eoshift":
+            shift = argument(1, "shift")
+            if shift is None:
+                raise NoRule("eoshift without a shift")
+            dim = argument(3, "dim") or "1"
+            # EOSHIFT(ARRAY, SHIFT [, BOUNDARY, DIM]): the third argument is
+            # what fills the vacated end. Dropped, ``eoshift(a, 1, -1d0)``
+            # filled it with zero (FNP-D0019).
+            boundary = argument(2, "boundary")
+            fill = f", boundary={boundary}" if boundary is not None else ""
+            return f"_f_eoshift({positional[0]}, {shift}, axis=({dim}) - 1{fill})"
+        if name in ("maxloc", "minloc"):
+            return self._locate(name, items, positional, keyword)
+        raise NoRule(f"unhandled array transform {name!r}")
+
+    def _ranked(self, *nodes: Any) -> int | None:
+        """The one rank every node has, or ``None`` when they differ or one
+        of them the semantics cannot rank."""
+        try:
+            ranks = {self.semantics.rank(n) for n in nodes if n is not None}
+        except REFUSED:
+            return None
+        return ranks.pop() if len(ranks) == 1 and None not in nodes else None
+
     def _locate(
         self, name: str, items: list[Any], positional: list[str], keyword: dict[str, str]
     ) -> str:
@@ -2483,12 +3779,12 @@ class Expressions:
         if back is not None and back != "False":
             raise NoRule(f"{name} with BACK=, the last extremum rather than the first")
         find = "np.argmax" if name == "maxloc" else "np.argmin"
-        if dim is not None and mask is not None:
-            raise NoRule(f"{name} with both DIM= and MASK=")
         extremum = "max" if name == "maxloc" else "min"
         # NumPy's search answers the first NaN, gfortran's skips them; only
         # an INTEGER array, which holds none, keeps NumPy's spelling.
         integer = bool(values) and self.semantics.is_integer(values[0])
+        if dim is not None and mask is not None:
+            return f"_f_loc({array}, '{extremum}', mask={mask}, dim={dim})"
         if dim is not None:
             if not integer:
                 return f"_f_loc({array}, '{extremum}', dim={dim})"
@@ -2623,23 +3919,79 @@ def _items(arglist: Any) -> list[Any]:
     return list(arglist.children) if hasattr(arglist, "children") else [arglist]
 
 
-def expand_power(base: str, exponent: int) -> str:
-    """``x**5`` as ``x * x * x * x * x``, square-and-multiply, LSB first.
+POWI_TABLE: tuple[int, ...] = (
+    0,
+    1,
+    1,
+    2,
+    2,
+    3,
+    3,
+    4,
+    4,
+    6,
+    5,
+    6,
+    6,
+    10,
+    7,
+    9,  # 0 - 15
+    8,
+    16,
+    9,
+    16,
+    10,
+    12,
+    11,
+    13,
+    12,
+    17,
+    13,
+    18,
+    14,
+    24,
+    15,
+    26,  # 16 - 31
+)
+"""GCC's ``powi_table`` (the power-tree method), as far as the exponents this
+emitter expands: ``x**n`` is ``x**(n - t[n]) * x**t[n]``, the factors shared.
 
-    Exactly the order gfortran's own expansion uses, because the point is to
-    round the way the reference binary rounds. A ``pow`` call is one to two
-    ULP away from this, which is enough to fail a bit-exact gate and not
-    enough for anyone to notice by looking.
+What ``x**n`` with a literal integer ``n`` compiles to under gfortran at
+``-O1`` and above -- the frontend expands ``n`` of -1, 0, 1 and 2 itself and
+hands the rest to ``__builtin_powi``, which the middle end expands through
+this table (``powi_as_mults``) whenever it optimises at all. Only ``-O0``
+leaves the call to libgcc's ``__powidf2``, whose LSB-first square-and-multiply
+is what ``expand_power`` used to write out: on ``x**5`` and ``x**6`` the two
+chains are one to three ULP apart, and every reference this engine builds
+(``-O1``) or replays (a project's ``-O2``/``-O3``) takes the table. Measured
+in ``tests/test_gfortran_powi_chain.py``.
+"""
+
+
+def expand_power(base: str, exponent: int) -> str:
+    """``x**5`` as ``((x * x) * x) * (x * x)``: GCC's power-tree chain.
+
+    The order gfortran's own expansion uses at every optimising level
+    (``POWI_TABLE``), because the point is to round the way the reference
+    binary rounds. A ``pow`` call is one to two ULP away from this, which is
+    enough to fail a bit-exact gate and not enough for anyone to notice by
+    looking; the LSB-first chain of ``__powidf2`` is as far off from ``x**5``
+    up. A negative exponent is the reciprocal of the positive power, as both
+    the middle end and libgcc take it.
     """
     negative = exponent < 0
-    remaining, result, square = abs(exponent), None, base
-    while remaining:
-        if remaining & 1:
-            result = square if result is None else f"({result} * {square})"
-        remaining >>= 1
-        if remaining:
-            square = f"({square} * {square})"
-    return f"(1.0 / {result})" if negative else str(result)
+    remaining = abs(exponent)
+    if remaining >= len(POWI_TABLE):
+        raise NoRule(f"integer power {exponent} is beyond the expansion table")
+    spelled: dict[int, str] = {1: base}
+
+    def power(n: int) -> str:
+        if n not in spelled:
+            spelled[n] = f"({power(n - POWI_TABLE[n])} * {power(POWI_TABLE[n])})"
+        return spelled[n]
+
+    result = power(remaining)
+    return f"(1.0 / {result})" if negative else result
 
 
 def _complex_half(node: Any) -> str:

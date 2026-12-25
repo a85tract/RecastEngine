@@ -552,9 +552,16 @@ def test_a_local_with_a_declared_initializer_starts_from_it(tmp_path: Path) -> N
     assert "floor_ = -2._r8" in source
     path = tmp_path / "con_mod.f90"
     path.write_text(source)
-    lines, _ = build(path).render(node_of(path, "pick"), "pick")
-    assert any(line.strip().startswith("floor_ = ") and "-2" in line for line in lines), lines
-    assert not any(line.strip() == "floor_ = 0.0" for line in lines)
+    subprograms = build(path)
+    lines, _ = subprograms.render(node_of(path, "pick"), "pick")
+    # An initialised local is SAVEd: module state ``pick__floor_``, initialised
+    # once at module scope with the declaration's value.
+    lines = lines + subprograms.saved_inits.get("pick", [])
+    starts = re.compile(r"\s*(\w+__)?floor_ = ")
+    assert any(starts.match(line) and "-2" in line for line in lines), lines
+    assert not any(
+        starts.match(line) and line.split("#")[0].strip().endswith("= 0.0") for line in lines
+    )
 
 
 def test_a_top_level_backward_goto_becomes_a_loop_region(source: Path) -> None:
@@ -682,7 +689,8 @@ def test_a_runtime_integer_exponent_is_lowered_the_way_a_literal_one_is(tmp_path
     path = tmp_path / "powers.f90"
     path.write_text(POWERS)
     lowered = "\n".join(build(path, profile="gfortran").render(node_of(path, "fill"), "fill")[0])
-    assert "_f_powi(x, ((j - 1)))" in lowered
+    # x is default REAL: the base enters as the binary32 it is (``_f4``)
+    assert "_f_powi(_f4(x), ((j - 1)))" in lowered
     left = "\n".join(build(path, profile="ifx").render(node_of(path, "fill"), "fill")[0])
     assert "(x ** ((j - 1)))" in left
 
@@ -730,3 +738,131 @@ def test_a_real_exponent_of_two_is_the_multiplication_gcc_folds_it_into(tmp_path
     other = build(path, profile="ifx").render(node_of(path, "squares"), "squares")[0]
     left = "\n".join(other)
     assert "a[0] = (x ** F_2P)" in left
+
+
+RUNTIME_BOUNDS = """\
+module gridm
+  use precision_mod, only: r8 => wp_r8
+  implicit none
+  type window_t
+    integer :: beg, end
+  end type window_t
+  integer :: m, buff_size
+  type(window_t) :: idw(3)
+  real(r8), allocatable :: x_cb(:), x_cc(:), rho_sf(:, :)
+contains
+  subroutine init(mm, b)
+    integer, intent(in) :: mm, b
+    m = mm
+    buff_size = b
+    allocate(x_cb(-1 - buff_size:m + buff_size))
+    allocate(x_cc(-buff_size:m + buff_size))
+    x_cb = 0.0_r8
+    x_cc = 0.0_r8
+  end subroutine init
+
+  subroutine regrid()
+    if (allocated(x_cc)) deallocate(x_cc)
+    allocate(x_cc(-buff_size:m + buff_size))
+    x_cc = 0.0_r8
+  end subroutine regrid
+
+  subroutine fill(v)
+    real(r8), intent(out) :: v
+    integer :: i
+    do i = -buff_size, m + buff_size
+      x_cc(i) = real(i, r8)
+    end do
+    x_cb(-1 - buff_size) = 7.0_r8
+    v = x_cc(-buff_size) + x_cb(-1 - buff_size)
+  end subroutine fill
+
+  subroutine two_sites(flag)
+    logical, intent(in) :: flag
+    if (flag) then
+      allocate(rho_sf(-buff_size:m + buff_size, -buff_size:m + buff_size))
+    else
+      allocate(rho_sf(-buff_size:m + buff_size, 0:0))
+    end if
+  end subroutine two_sites
+
+  subroutine read_two(v)
+    real(r8), intent(out) :: v
+    v = rho_sf(0, 0)
+  end subroutine read_two
+
+  subroutine windowed(v)
+    real(r8), intent(out) :: v
+    real(r8) :: work(idw(1)%beg:idw(1)%end, 0:m)
+    work = 1.0_r8
+    v = work(idw(1)%beg, 0)
+  end subroutine windowed
+end module gridm
+"""
+
+
+def _gridm(tmp_path: Path) -> Path:
+    path = tmp_path / "gridm.f90"
+    path.write_text(RUNTIME_BOUNDS)
+    return path
+
+
+def test_a_module_array_allocated_from_a_run_time_lower_bound_shifts_by_it(
+    tmp_path: Path,
+) -> None:
+    """``allocate(x_cb(-1 - buff_size:m + buff_size))`` with ``buff_size``
+    module state (MFC's grid): the reader shifts by the same expression,
+    spelled through the names table, instead of refusing the array."""
+    path = _gridm(tmp_path)
+    lines, report = build(path).render(node_of(path, "fill"), "fill")
+    text = "\n".join(lines)
+    assert not any(e["status"] == "agent_queue" for e in report), text
+    assert "x_cc[(i) - (- buff_size)]" in text, text
+    assert "x_cb[(((-1) - buff_size)) - (- 1 - buff_size)]" in text, text
+    lines, report = build(path).render(node_of(path, "init"), "init")
+    text = "\n".join(lines)
+    assert not any(e["status"] == "agent_queue" for e in report), text
+    assert "((m + buff_size)) - (((-1) - buff_size)) + 1" in text, text
+
+
+def test_deallocate_and_allocated_keep_the_none_mirror_under_a_run_time_bound(
+    tmp_path: Path,
+) -> None:
+    path = _gridm(tmp_path)
+    lines, report = build(path).render(node_of(path, "regrid"), "regrid")
+    text = "\n".join(lines)
+    assert not any(e["status"] == "agent_queue" for e in report), text
+    assert "x_cc = None" in text, text
+    assert "x_cc is not None" in text, text
+
+
+def test_two_allocate_sites_that_disagree_keep_the_bounds_of_the_one_that_ran(
+    tmp_path: Path,
+) -> None:
+    """``rho_sf`` is allocated ``(-buff_size:.., -buff_size:..)`` in one arm
+    and ``(-buff_size:.., 0:0)`` in the other: no static shift serves both,
+    and neither arm's is picked. The bounds are the executed ALLOCATE's: each
+    arm keeps its own beside the variable, and a reference subtracts the
+    ones in force (MFC's ``rho_sf``; it used to refuse, naming both lines)."""
+    path = _gridm(tmp_path)
+    lines, report = build(path).render(node_of(path, "read_two"), "read_two")
+    text = "\n".join(lines)
+    assert not any(e["status"] == "agent_queue" for e in report), report
+    assert "_f_state_lb('gridm.rho_sf', 1)" in text, text
+    assert "_f_state_lb('gridm.rho_sf', 2)" in text, text
+    assert "buff_size" not in text, text
+    lines, report = build(path).render(node_of(path, "two_sites"), "two_sites")
+    text = "\n".join(lines)
+    assert not any(e["status"] == "agent_queue" for e in report), report
+    assert text.count("_f_set_state_lb('gridm.rho_sf', ") == 2, text
+
+
+def test_a_local_sized_by_an_element_s_component_renders_the_element(tmp_path: Path) -> None:
+    """``work(idw(1)%beg:idw(1)%end, 0:m)``: MFC sizes its locals off the
+    module's index windows, an array of derived type read at run time. The
+    bound tokenizer stopped at the subscript; the element is one token."""
+    path = _gridm(tmp_path)
+    lines, report = build(path).render(node_of(path, "windowed"), "windowed")
+    text = "\n".join(lines)
+    assert not any(e["status"] == "agent_queue" for e in report), text
+    assert "idw[0].end" in text and "idw[0].beg" in text, text

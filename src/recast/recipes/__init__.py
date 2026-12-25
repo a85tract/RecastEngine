@@ -24,6 +24,39 @@ GOLDEN_DEFAULT_FC = "gfortran"
 oracle's own default, repeated here because the recipe has to know which
 compiler its transform is matching before either plugin is instantiated."""
 
+TOOLCHAIN_KEYS = ("fc", "cc")
+"""The top-level keys that name the reference's toolchain: the Fortran
+compiler and the C compiler f2py links the extension with."""
+
+
+def golden_toolchain(config: Mapping[str, Any], plugin: str) -> dict[str, Any]:
+    """The top-level ``fc``/``cc`` as one of the golden oracles receives them.
+
+    The compiler is a fact about the run, not about one stage: a tree built
+    with a conda gfortran names it once, at the top, and every build in the
+    run -- the reference, the flat oracle's library, the extension f2py
+    links -- has to use it. Read only by the oracle stages that compile,
+    and under the stage's own table, so ``stages.f2py-golden.fc`` still
+    wins where an operator wrote both. Left where it was, CISM's reference
+    silently compiled with the system gfortran while its config named
+    another (survey, blocker 3).
+    """
+    if plugin not in GOLDEN_ORACLES:
+        return {}
+    return {key: config[key] for key in TOOLCHAIN_KEYS if config.get(key) is not None}
+
+
+def golden_fc(config: Mapping[str, Any], oracle: str) -> Any:
+    """The Fortran compiler the golden oracle ``oracle`` builds with under
+    ``config``: the stage's own ``fc``, else the top-level one, else the
+    oracle's default."""
+    stages = config.get("stages")
+    oracle_config = stages.get(oracle) if isinstance(stages, Mapping) else None
+    fc = oracle_config.get("fc") if isinstance(oracle_config, Mapping) else None
+    if fc is None:
+        fc = config.get("fc")
+    return fc if fc is not None else GOLDEN_DEFAULT_FC
+
 
 class TranslateRecipe(Recipe):
     """Rule-driven language translation, gated on a compiled oracle.
@@ -69,7 +102,11 @@ class TranslateRecipe(Recipe):
         oracle = config.get("oracle", "f2py-golden")
         return [
             Stage("executor", config.get("executor", "local")),
-            Stage("frontend", config.get("frontend", "fortran")),
+            Stage(
+                "frontend",
+                config.get("frontend", "fortran"),
+                config=_storage_convention_of(config, oracle),
+            ),
             Stage("transform", f"translate.{target}", config=_lowering_of(config, oracle)),
             Stage("verifier", "static.rwset", gate=True),
             Stage("oracle", oracle),
@@ -93,8 +130,9 @@ def _lowering_of(config: dict[str, Any], oracle: str) -> dict[str, Any]:
     own default. Left to the two plugins' separate defaults the recipe
     compared an ``ifx`` lowering against a gfortran build, and a squared real
     was one to two ULP from bit-exact with nothing in the source to blame.
-    So the recipe binds them: the oracle's ``fc`` (its default when unset),
-    when it names a known profile. An operator's word wins either way --
+    So the recipe binds them: the oracle's ``fc`` (the top-level one when the
+    stage names none, its default when neither does), when it names a known
+    profile. An operator's word wins either way --
     ``compiler_semantics`` binds both stages itself and must not meet a
     second, contradicting declaration here, and an explicit
     ``stages.<transform>.profile`` is merged over this declaration by the
@@ -103,11 +141,44 @@ def _lowering_of(config: dict[str, Any], oracle: str) -> dict[str, Any]:
     """
     if config.get("compiler_semantics") is not None or oracle not in GOLDEN_ORACLES:
         return {}
-    stages = config.get("stages")
-    oracle_config = stages.get(oracle) if isinstance(stages, Mapping) else None
-    fc = oracle_config.get("fc") if isinstance(oracle_config, Mapping) else None
-    compiler = fc if fc is not None else GOLDEN_DEFAULT_FC
+    compiler = golden_fc(config, oracle)
     return {"profile": compiler} if compiler in PROFILES else {}
+
+
+REPLAY_ORACLE = "dump-replay"
+"""The oracle that is *read*: a recording of the source's own run."""
+
+
+def _storage_convention_of(config: dict[str, Any], oracle: str) -> dict[str, Any]:
+    """The frontend's ``intent(out)`` array convention, when the operator has
+    not chosen one and the reference is a recording.
+
+    Fortran passes array storage: an explicit-shape ``intent(out)`` dummy is
+    the caller's array, and a callee that defines only part of it -- one
+    slice ``dq(:, n, :)`` per call, the rows ``1:ngrid`` of a vector of
+    ``nvector`` -- leaves the rest holding whatever the caller's storage
+    held. The frontend's default convention (``buffer_out_arrays=
+    "unsizable"``) has the translation allocate a sizable OUT array afresh
+    and return it whole, which is right wherever the callee defines every
+    element and is what the engine's corpus was differenced under; where
+    the callee does not, the fresh zeros replace the caller's values and
+    every consumer downstream reads different bytes (RAMSES's ``uslope``,
+    whose per-variable slope calls each returned a zero-filled ``dq``).
+
+    A recording holds what the caller's storage held before the call: the
+    probes write every array dummy as ``# INPUT`` before and the written
+    ones as ``# OUTPUT`` after. So under the replay oracle the faithful
+    convention costs nothing and buys the caller's bytes, and the recipe
+    binds them: ``buffer_out_arrays="all"`` for the Fortran frontend, the
+    gate handing each candidate the recorded pre-call buffer. An operator's
+    ``stages.fortran.buffer_out_arrays`` is merged over this by the runner
+    and wins. A compiled oracle keeps the frontend's own default: the f2py
+    wrapper sizes and returns an explicit-shape OUT array itself, so there
+    is no caller's buffer on that side to agree with.
+    """
+    if oracle != REPLAY_ORACLE or config.get("frontend", "fortran") != "fortran":
+        return {}
+    return {"buffer_out_arrays": "all"}
 
 
 class RefactorRecipe(Recipe):

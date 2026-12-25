@@ -23,6 +23,7 @@ from recast.fortran.expr import (
     Expr,
     UnsupportedExpression,
     build,
+    default_real,
     names_used,
     real_kind_of,
     substitute,
@@ -86,6 +87,7 @@ def _harvest(ast: Any) -> dict[str, tuple[Any, int | None, str | None, str | Non
                 "INTEGER": "int",
                 "COMPLEX": "complex",
                 "CHARACTER": "str",
+                "LOGICAL": "logical",
             }.get(base)
             kind_spelling_ = kind_spelling(type_text, base)
             for ent in walk(decl, f03.Entity_Decl):
@@ -173,10 +175,12 @@ def declared_dtype(
         # No real width to place: an integer's storage is exact, and a
         # character constant is its text.
         return declared
+    if declared == "logical":
+        return "bool"  # nor a logical's
     if declared not in ("real", "complex"):
         return None
     if kind_spelling is None:
-        parts: str | None = "float32"  # default real
+        parts: str | None = default_real(kinds)  # a bare ``real``
     else:
         try:
             parts = real_kind_of(kind_spelling, kinds)

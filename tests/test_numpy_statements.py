@@ -43,11 +43,42 @@ module emit_mod
     real(r8) :: dx
   end type grid_t
 
+  type slot_t
+    real(r8), pointer :: r => null()
+  end type slot_t
+
+  type cell_t
+    real(r8) :: w
+    type(cell_t), pointer :: next => null()
+    type(grid_t), pointer :: g => null()
+    type(slot_t) :: slots(3)
+  end type cell_t
+
+  type table_t
+    real(r8) :: states(3)
+    character(len=8) :: names(3)
+  end type table_t
+
   interface scale_it
     module procedure scale_scalar, scale_vector
   end interface scale_it
 
 contains
+
+  integer function find_index(names, name)
+    character(len=*), intent(in) :: names(:), name
+    integer :: i
+    find_index = 0
+    do i = 1, size(names)
+      if (trim(names(i)) == trim(name)) find_index = i
+    end do
+  end function find_index
+
+  subroutine looked_up(t, urban)
+    type(table_t), intent(in) :: t
+    real(r8), intent(out) :: urban
+    urban = t%states(find_index(t%names, 'urban'))
+  end subroutine looked_up
 
   subroutine assigns(a, g, h, s)
     real(r8), intent(inout) :: a(10)
@@ -160,6 +191,18 @@ contains
     data whole(:) /1.0_r8, 2.0_r8, 3.0_r8/
     x = table(1) + counter + whole(2)
   end subroutine initialised
+
+  subroutine tabled(ib, ig, iout, rout)
+    integer, intent(in) :: ib, ig
+    integer, intent(out) :: iout
+    real(r8), intent(out) :: rout
+    integer :: icb(3, 0:2)
+    real(r8) :: tab(2, 2)
+    data icb /1, 2, 3, 4, 5, 6, 7, 8, 9/
+    data tab /1.0_r8, 2.0_r8, 3.0_r8, 4.0_r8/
+    iout = icb(ib, ig)
+    rout = tab(ib, ig)
+  end subroutine tabled
 
   subroutine sections(a, b, n)
     real(r8), intent(inout) :: a(10), b(0:9)
@@ -417,6 +460,26 @@ contains
     inquire(unit=u, encoding=enc)
     error stop 'nothing to do'
   end subroutine io_edges
+
+  subroutine links(c, first, g, k)
+    type(cell_t), intent(inout) :: c
+    type(cell_t), pointer, intent(in) :: first
+    type(grid_t), target, intent(in) :: g
+    integer, intent(in) :: k
+    c%next => first
+    c%next%next => null()
+    c%g => g
+    c%slots(k)%r => g%dx
+    first%next%g => c%g
+    nullify(c%next%g)
+  end subroutine links
+
+  subroutine remap(p, a)
+    real(r8), pointer :: p(:)
+    real(r8), target, intent(in) :: a(:)
+    p(0:) => a
+  end subroutine remap
+
   subroutine pseudorank(a, n, tau, k, kp1)
     real(r8), intent(in) :: a(n, n)
     integer, intent(in) :: n
@@ -727,6 +790,47 @@ def test_a_data_section_with_implied_edges_takes_the_declared_bounds(
     ]
 
 
+def test_a_rank_n_data_fills_the_buffer_in_column_major_order(
+    sources: dict[str, Path],
+) -> None:
+    """RRTMG's ``data icb /.../`` for ``icb(nbndlw, 0:2)``: DATA fills an
+    array in element order, which is column-major. Written flat, the 48
+    values could not broadcast into ``(16, 3)``; laid out at translation
+    as the nested literal NumPy reads row-major, they land where
+    ``icb(ib, ig)`` reads them, a 0-based dimension included, and the line
+    names nothing the Fortran statement does not. The dtype is the declared
+    one, and a rank-1 table keeps the flat spelling."""
+    from recast.fortran._parse import parse as parse_source
+
+    statements, _ = build(sources["emit_mod"], "tabled")
+    subprogram = next(
+        sub
+        for sub in walk(
+            parse_source(sources["emit_mod"]),
+            (f03.Subroutine_Subprogram, f03.Function_Subprogram),
+        )
+        if str(walk(sub, (f03.Subroutine_Stmt, f03.Function_Stmt))[0].children[1]).lower()
+        == "tabled"
+    )
+    data = walk(subprogram, f03.Data_Stmt)
+    rendered = statements.data_statement(data[0], 1)
+    assert rendered == [
+        "    icb[...] = np.array([[1, I_4, I_7], [2, I_5, I_8], [I_3, I_6, I_9]], dtype=np.int32)"
+    ]
+    assert statements.data_statement(data[1], 1) == [
+        "    tab[...] = np.array([[1.0, F_3P0], [F_2P0, F_4P0]], dtype=np.float64)"
+    ]
+    import numpy as np
+
+    namespace: dict[str, Any] = {"np": np, "icb": np.zeros((3, 3), dtype=np.int32)}
+    namespace.update({f"I_{v}": v for v in range(3, 10)})
+    exec(rendered[0].strip(), namespace)
+    icb = namespace["icb"]
+    # icb(2, 0) is the second value, icb(1, 1) the fourth, icb(3, 2) the last.
+    assert icb[1, 0] == 2 and icb[0, 1] == 4 and icb[2, 2] == 9
+    assert icb.dtype == np.int32
+
+
 def test_a_descending_section_carries_its_declared_lower_bound(
     sources: dict[str, Path],
 ) -> None:
@@ -780,7 +884,8 @@ def test_an_implied_do_in_an_array_constructor_is_a_comprehension(
 def test_do_bounds_shift_by_the_sign_of_the_step(sources: dict[str, Path]) -> None:
     """Fortran's do reaches its last element; the exclusive stop edge moves
     the other way when counting down, and a variable step only knows its
-    direction at run time."""
+    direction at run time -- and whether it is the zero step the processor
+    traps on (``_f_do_step``, tests/test_do_zero_step.py)."""
     statements, nodes = build(sources["emit_mod"], "loops")
     do = pick(nodes, f03.Block_Nonlabel_Do_Construct)
     assert statements.render(do, 1)[0] == "    for i in range(1, n + 1):"
@@ -789,7 +894,7 @@ def test_do_bounds_shift_by_the_sign_of_the_step(sources: dict[str, Path]) -> No
     variable = pick(nodes, f03.Block_Nonlabel_Do_Construct, 2)
     assert (
         statements.render(variable, 1)[0]
-        == "    for i in range(1, (n) + (1 if (j) > 0 else -1), j):"
+        == "    for i in range(1, (n) + (1 if (j) > 0 else -1), _f_do_step(j)):"
     )
 
 
@@ -871,14 +976,17 @@ def test_a_function_hands_its_inout_dummies_back_beside_its_result(
     assert statements.render(nodes[0], 1) == ["    alpha, cnt = bump(x, cnt)"]
 
 
-def test_a_function_with_inout_dummies_inside_an_expression_is_refused(
+def test_a_function_with_inout_dummies_inside_an_expression_is_evaluated_first(
     sources: dict[str, Path],
 ) -> None:
-    """``1 + bump(x, cnt)`` has nowhere to put ``cnt``; refused by name
-    rather than rendered as an expression that drops the write."""
+    """``1 + bump(x, cnt)`` has nowhere to put ``cnt`` inside the expression,
+    so the reference is evaluated first, ``cnt`` carried back, and the
+    expression reads the temporary -- rather than an expression that drops
+    the write (tests/test_numpy_function_outputs_operand.py)."""
     statements, nodes = build(sources["emit_mod"], "search")
-    with pytest.raises(REFUSED, match="bump has OUT/INOUT dummy argument"):
-        statements.render(nodes[1], 1)
+    lines = [line.strip() for line in statements.render(nodes[1], 1)]
+    assert lines[0] == "_fo0, cnt = bump(x, cnt)", lines
+    assert lines[-1].startswith("t = ") and "_fo0" in lines[-1] and "bump" not in lines[-1]
 
 
 def test_cycle_and_a_do_while_translate_directly(sources: dict[str, Path]) -> None:
@@ -937,6 +1045,48 @@ def test_a_goto_with_no_structuring_pattern_is_refused(sources: dict[str, Path])
     goto = next(n for n in nodes if isinstance(n, f03.Goto_Stmt) and "30" in str(n))
     with pytest.raises(REFUSED):
         statements.render(goto, 1)  # outside its region, nothing catches it
+
+
+# --- pointers ----------------------------------------------------------------
+
+
+def test_a_pointer_assignment_to_a_component_is_an_attribute_write(
+    sources: dict[str, Path],
+) -> None:
+    """``this%next => first``: fparser spells the component target as
+    ``Data_Pointer_Object(scope, '%', name)``, three children with the ``%``
+    in the middle, and the expression renderer took it for a binary operator
+    -- every ``obj%p => x`` in a tree was refused as ``operator '%'``. It is
+    an attribute of the scope, the way ``obj%p = x`` already is, through a
+    subscripted or nested scope alike."""
+    statements, nodes = build(sources["emit_mod"], "links")
+    assert statements.render(nodes[0], 1) == ["    c.next = first  # ptr alias (view)"]
+    assert statements.render(nodes[1], 1) == ["    c.next.next = None  # ptr => null()"]
+    assert statements.render(nodes[2], 1) == ["    c.g = g  # ptr alias (view)"]
+    assert statements.render(nodes[3], 1) == ["    c.slots[k - 1].r = g.dx  # ptr alias (view)"]
+    assert statements.render(nodes[4], 1) == ["    first.next.g = c.g  # ptr alias (view)"]
+    assert statements.render(nodes[5], 1) == ["    c.next.g = None  # nullify"]
+
+
+def test_a_component_actual_of_a_constructor_shaped_call_is_the_component(
+    sources: dict[str, Path],
+) -> None:
+    """``t%states(find_index(t%names, 'urban'))``: a call with a character
+    actual is fparser's ``Structure_Constructor``, and the component actual
+    inside it a ``Proc_Component_Ref(t, '%', names)`` -- the same three
+    children the pointer target has, refused the same way as ``operator
+    '%'`` (FATES' land-use lookups). It is the component reference."""
+    statements, nodes = build(sources["emit_mod"], "looked_up")
+    assert statements.render(nodes[0], 1) == [
+        "    urban = t.states[find_index(t.names, 'urban') - 1]"
+    ]
+
+
+def test_a_pointer_assignment_with_bounds_is_refused_by_name(sources: dict[str, Path]) -> None:
+    """``p(0:) => a`` rebounds the pointer; an alias does not carry that."""
+    statements, nodes = build(sources["emit_mod"], "remap")
+    with pytest.raises(REFUSED, match="bounds spec or bounds remapping"):
+        statements.render(nodes[0], 1)
 
 
 # --- allocation --------------------------------------------------------------
@@ -1559,10 +1709,11 @@ def test_inquire_assigns_every_specifier_it_can_answer(sources: dict[str, Path])
 def test_read_unpacks_its_item_list_and_its_iostat(sources: dict[str, Path]) -> None:
     """A READ writes every item in its list, so the translation is the
     assignment those writes make -- with IOSTAT= in front of them, because a
-    statement that asks for the status does not abort on a bad record."""
+    statement that asks for the status does not abort on a bad record -- and
+    hands the runtime what ``x`` holds, which is what ``x`` keeps then."""
     statements, nodes = build(sources["emit_mod"], "io_edges")
     assert statements.render(pick(nodes, f03.Read_Stmt), 1) == [
-        "    ios, x = _f_read(u, None, [('float64', None, None)], strict=False)"
+        "    ios, x = _f_read(u, None, [('float64', None, None)], strict=False, held=lambda: (x,))"
     ]
 
 

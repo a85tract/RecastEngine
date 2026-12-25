@@ -380,9 +380,12 @@ def test_a_reference_the_differential_cannot_exercise_is_named_ungated() -> None
         ],
     }
     reasons = {s["name"]: f2py_module.unexercisable(s) for s in record["subprograms"]}
-    assert reasons["loadtxt"].startswith("filename: character dummy")
+    # A character scalar dummy and a character result are drawn and compared
+    # as bytes (``test_bitexact_character_draws``); the allocatable array the
+    # callee sizes is what leaves ``loadtxt`` without a reference.
+    assert reasons["loadtxt"] == "d: allocatable array the callee sizes"
     assert reasons["arange"] == "u: allocatable array the callee sizes"
-    assert reasons["label"] == "character result, fixed at len=128 by the wrapper"
+    assert reasons["label"] is None
     # An optional dummy is dropped from both calls, so it disqualifies nothing.
     assert reasons["newunit"] is None
     # A scalar LOGICAL INOUT, mandatory or not, compares fine.
@@ -1146,8 +1149,13 @@ def bump(x):
     assert "cannot pair both its result and side effects" in verdict.detail
 
 
-def test_unknown_intent_fails_closed_before_execution(tmp_path: Path) -> None:
-    """UNKNOWN is wrapped as INOUT, so omitting its side effect is unsound."""
+def test_unknown_intent_is_compared_as_inout_and_a_changed_scalar_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """UNKNOWN is wrapped as INOUT, and compared that way: the dummy is drawn,
+    passed to both sides, and read back. A scalar the reference updated is
+    the one post-call value the candidate cannot hand back (its translation
+    returns declared outputs only), so it fails closed, by name."""
     emitted = b"""\
 _SIGNATURES = {
     "touch": {
@@ -1161,7 +1169,7 @@ _SIGNATURES = {
 }
 
 def touch(x):
-    raise AssertionError("candidate subroutine must not execute")
+    return None
 """
     candidate = Candidate(
         unit="fortran:unknown_intent",
@@ -1172,7 +1180,8 @@ def touch(x):
     class Truth:
         @staticmethod
         def w_touch(x):
-            raise AssertionError("oracle subroutine must not execute")
+            # The wrapper's INOUT scalar: a rank-0 buffer, updated in place.
+            x[...] = 1.0
 
     ref = OracleRef(
         unit=candidate.unit,
@@ -1190,7 +1199,7 @@ def touch(x):
     )
 
     assert verdict.confidence is Confidence.FAILED
-    assert "UNKNOWN intent" in verdict.detail
+    assert "x: declared without INTENT, and the reference updated it" in verdict.detail
 
 
 def _integer_output_verdict(

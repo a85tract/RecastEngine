@@ -1,7 +1,10 @@
 {
   "stages": {
     "fortran": {
-      "exclude": ["corpus"]
+      "exclude": [
+        "corpus",
+        "tests/fixtures"
+      ]
     }
   }
 }

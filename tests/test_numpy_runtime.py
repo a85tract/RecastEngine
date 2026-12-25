@@ -292,16 +292,17 @@ def test_huge_distinguishes_real_from_integer() -> None:
     assert runtime._f_huge(np.int32(1)) == np.iinfo(np.int32).max
 
 
-def test_epsilon_and_tiny_are_float64_only() -> None:
-    """Without the declared kind these return the double-precision value
-    whatever they are handed, which was the known limitation pinned here.
-    The emitter now passes the kind (FNP-D0008), and with it the answer is
-    the kind's."""
+def test_epsilon_and_tiny_answer_for_the_argument_kind() -> None:
+    """Fortran's EPSILON and TINY depend on the argument's kind. They used
+    to return the double-precision value whatever they were handed -- a
+    pinned limitation, harmless while every kernel was ``r8`` -- and answer
+    for the kind since the model inquiries (``digits``, ``range``, ...)
+    joined them; a Python float is the translation's default real."""
     assert runtime._f_epsilon(np.float64(1.0)) == np.finfo(np.float64).eps
-    assert runtime._f_epsilon(np.float32(1.0)) == np.finfo(np.float64).eps
-    assert runtime._f_tiny(np.float32(1.0)) == np.finfo(np.float64).tiny
-    assert runtime._f_epsilon(1.0, "float32") == np.finfo(np.float32).eps
-    assert runtime._f_tiny(1.0, "float32") == np.finfo(np.float32).tiny
+    assert runtime._f_epsilon(1.0) == np.finfo(np.float64).eps
+    assert runtime._f_epsilon(np.float32(1.0)) == np.finfo(np.float32).eps
+    assert runtime._f_tiny(np.float32(1.0)) == np.finfo(np.float32).tiny
+    assert runtime._f_tiny(np.zeros(2)) == np.finfo(np.float64).tiny
 
 
 def test_lbound_is_one_for_a_translated_array() -> None:
@@ -501,6 +502,34 @@ def test_a_zero_width_field_is_as_wide_as_its_value(tmp_path: Any) -> None:
     assert runtime._f_fmt_write("(f0.6)", 1.5) == "1.500000"
 
 
+@pytest.mark.parametrize(
+    ("fmt", "value", "written"),
+    [
+        # gfortran 14's own output, each line; MARBL's status log writes every
+        # derived parameter as ``(2A, E24.17, 2A)``
+        ("(E24.17)", 30.0, " 0.30000000000000000E+02"),
+        ("(E24.17)", 0.06 / 86400.0, " 0.69444444444444437E-06"),
+        ("(E24.17)", 1.0 / 86400.0, " 0.11574074074074073E-04"),
+        ("(E24.17)", -1.0 / 3.0, "-0.33333333333333331E+00"),
+        ("(E24.17)", 0.1, " 0.10000000000000001E+00"),
+        ("(ES24.16)", 0.06 / 86400.0, "  6.9444444444444437E-07"),
+        ("(ES24.16)", 30.0, "  3.0000000000000000E+01"),
+        ("(E10.3)", 9.99999, " 0.100E+02"),
+        ("(ES10.3E3)", 9.99999, "1.000E+001"),
+        ("(E10.3)", 0.0, " 0.000E+00"),
+    ],
+)
+def test_e_editing_writes_the_values_own_correctly_rounded_digits(
+    fmt: str, value: float, written: str
+) -> None:
+    """``Ew.d``/``ESw.d`` print the double's decimal digits rounded once, as
+    the compiled WRITE does. Scaling by ``10.0**exp`` first rounded twice:
+    MARBL's derived-parameter log line ``Tref = 0.30000000000000000E+02``
+    came out ``0.29999999999999999E+02`` from the translation, the value
+    itself bit-identical."""
+    assert runtime._f_fmt_write(fmt, value) == written
+
+
 def test_a_stream_connection_is_unformatted_and_pos_counts_bytes(tmp_path: Any) -> None:
     """``access='stream'`` with no FORM= is an UNFORMATTED connection --
     gfortran reports it as one -- and it is how a program reads a file byte
@@ -618,18 +647,27 @@ def test_int_of_a_value_no_integer_holds_is_the_conversion_the_compiler_emits() 
 
 
 @pytest.mark.parametrize("exponent", [0, 1, 2, 3, 4, 5, 7, 12, -1, -3])
-def test_a_runtime_integer_power_is_the_expansion_a_literal_one_gets(exponent: int) -> None:
+def test_a_runtime_integer_power_is_libgcc_square_and_multiply(exponent: int) -> None:
     """``(xe(i)-x0)**(j-1)`` has no literal for ``expand_power`` to expand, so
     what was left was Python's ``**`` -- a libm ``pow`` call gfortran never
-    makes for an integer exponent. libgcc squares and multiplies, LSB first,
-    which is exactly what ``expand_power`` writes out when it can, so the two
-    routes have to reach the same bits or a subprogram is bit-exact or not
-    depending on whether its exponent happened to be a literal."""
+    makes for an integer exponent. A runtime exponent is a ``__powidf2``
+    call at every optimisation level, and libgcc squares and multiplies LSB
+    first. (A *literal* exponent is expanded through GCC's power tree
+    instead, ``test_gfortran_powi_chain``; the two agree up to ``x**4``.)"""
     from recast.transform.numpy.expressions import expand_power
 
     for x in (0.31672977626795387, -3.25, 1.0000000001, 7.5e-8):
-        spelled = eval(expand_power("x", exponent), {"x": x}) if exponent else 1.0
-        assert runtime._f_powi(x, exponent) == spelled, f"{x}**{exponent}"
+        remaining, expected, square = abs(exponent), 1.0, x
+        while remaining:
+            if remaining & 1:
+                expected = expected * square
+            remaining >>= 1
+            square = square * square
+        expected = 1.0 / expected if exponent < 0 else expected
+        assert runtime._f_powi(x, exponent) == expected, f"{x}**{exponent}"
+        if abs(exponent) <= 4:
+            spelled = eval(expand_power("x", exponent), {"x": x}) if exponent else 1.0
+            assert runtime._f_powi(x, exponent) == spelled, f"{x}**{exponent}"
 
 
 def test_a_runtime_integer_power_is_not_the_pow_call_python_would_make() -> None:
@@ -755,3 +793,57 @@ def test_a_step_of_either_sign_enumerates_what_fortran_does(
     step. The runtime's slice picks exactly the Fortran indices (#75)."""
     indices = np.arange(lb, lb + 10)  # the array's own Fortran indices
     assert indices[runtime._f_rstep_any(lo, hi, st, lb)].tolist() == want
+
+
+def test_a_record_array_builds_each_record_on_first_access() -> None:
+    """``type(t) :: x(n)`` as ``_derived_records``: the buffer starts as
+    ``None``s and an element is made by the factory the first time it is
+    read -- the same record the eager array held -- so a table declared
+    216000 long (MFC's ``patch_ib``) costs nothing until used. Views,
+    iteration, copies and a pickle round trip keep the factory."""
+    import copy
+    import pickle
+
+    made: list[int] = []
+
+    def factory() -> Any:
+        o = runtime._new_derived()
+        o.id = len(made)
+        o.buf = np.zeros((3,))
+        made.append(o.id)
+        return o
+
+    records = runtime._derived_records(factory, (4,))
+    assert records.shape == (4,) and made == []
+    records[2].buf[1] = 5.0
+    assert made == [0] and records[2].buf[1] == 5.0 and records[2] is records[2]
+    assert [r.id for r in records] == [1, 2, 0, 3]
+    second = records[1:3]
+    assert second[0] is records[1]
+    grid = runtime._derived_records(factory, (2, 3))
+    grid[1, 2].id = 99
+    assert grid[1][2].id == 99 and grid[0, 0].id != 99
+    cloned = copy.deepcopy(records)
+    assert cloned[0] is not records[0] and cloned[0].id == records[0].id
+    fresh = runtime._derived_records(runtime._new_derived, (2,))
+    back = pickle.loads(pickle.dumps(fresh))
+    assert isinstance(back[1], runtime._new_derived) and back[1] is back[1]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (np.zeros((2, 3), dtype=np.int32), 4),
+        (np.zeros(4, dtype=np.int64), 8),
+        (np.zeros(4), 8),
+        (np.zeros(4, dtype=np.float32), 4),
+        (np.zeros(2, dtype=np.complex128), 8),
+        (np.zeros(2, dtype=bool), 4),
+        (np.int32(3), 4),
+        (2.5, 8),
+    ],
+)
+def test_kind_of_an_array_is_its_elements_kind(value: Any, expected: int) -> None:
+    # Duo's ArrayStart('quanta', alloc, size(iquanta2ilevel), kind(iquanta2ilevel)):
+    # the array table sizes the array by it; an array's KIND was 1
+    assert runtime._f_kind(value) == expected

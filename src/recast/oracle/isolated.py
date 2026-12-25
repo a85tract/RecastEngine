@@ -49,9 +49,18 @@ class ReferenceAborted(RecastError):
     refusing its inputs from one reading outside its arrays.
     """
 
-    def __init__(self, message: str, *, runtime_error: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        runtime_error: str | None = None,
+        exit_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.runtime_error = runtime_error
+        #: The status the process ended with (``error stop 1`` is 1, a
+        #: signal is negative), or None where it could not be collected.
+        self.exit_status = exit_status
 
 
 _RUNTIME_ERROR = "Fortran runtime error:"
@@ -73,12 +82,20 @@ class ReferenceRaised(RecastError):
 _WORKER = r"""
 import importlib, os, pickle, struct, sys
 
+# The protocol keeps the original stdin as well; fd 0 is an empty file, so
+# that a READ(*) from the reference (libgfortran reads fd 0 directly, Duo's
+# readinput does) meets end of file instead of taking a request's bytes.
+_in = os.fdopen(os.dup(0), "rb")
+_empty = os.open(os.devnull, os.O_RDONLY)
+os.dup2(_empty, 0)
+os.close(_empty)
+
 def _read():
-    head = sys.stdin.buffer.read(8)
+    head = _in.read(8)
     if len(head) < 8:
         return None
     (size,) = struct.unpack("!Q", head)
-    return pickle.loads(sys.stdin.buffer.read(size))
+    return pickle.loads(_in.read(size))
 
 # The protocol keeps the original stdout; fd 1 goes to stderr so that a
 # PRINT from the reference (libgfortran writes fd 1 directly) cannot land
@@ -236,6 +253,7 @@ class IsolatedModule:
                 f"reference {self._module_name}.{name} ended the process"
                 f" (exit {code if code is not None else '?'}) instead of answering{tail}",
                 runtime_error=_runtime_error(tail),
+                exit_status=code,
             )
         if reply[0] == "raised":
             raise ReferenceRaised(f"{self._module_name}.{name}: {reply[1]}")

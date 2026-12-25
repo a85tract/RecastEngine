@@ -596,3 +596,49 @@ def test_a_bare_call_to_a_library_procedure_recast_supplies_is_bound(tmp_path: P
     assert "    dgesv(n, 1, a, n, ipiv, b, n, info)\n" in text
     assert "\ndef dgesv(" in text and "\ndef _recast_ref_gepp(" in text
     assert "dgesv" in candidate.notes["rwset"]["procedures"]
+
+
+def test_a_definition_answers_for_a_call_before_an_interface_block(tmp_path: Path) -> None:
+    """fftpack declares ``zfftf`` in a module's INTERFACE block and defines it
+    in a file of its own, with other intents. The translation calls the
+    definition, so the read/write sets are the definition's too."""
+    from recast.executors.local import LocalExecutor
+    from recast.transform.numpy.translate import NumpyTranslation
+    from recast.verify.rwset import factory as rwset
+
+    (tmp_path / "api.f90").write_text("""\
+module api
+  interface
+    subroutine work(n, w)
+      integer, intent(in) :: n
+      real(8), intent(in) :: w(*)
+    end subroutine work
+  end interface
+end module api
+""")
+    (tmp_path / "work.f90").write_text("""\
+subroutine work(n, w)
+  implicit none
+  integer, intent(in) :: n
+  real(8), intent(inout) :: w(*)
+  w(1:n) = 2.0d0 * w(1:n)
+end subroutine work
+""")
+    (tmp_path / "user_mod.f90").write_text("""\
+module user_mod
+  use api, only: work
+  implicit none
+contains
+  subroutine go(n, w)
+    integer, intent(in) :: n
+    real(8), intent(inout) :: w(n)
+    call work(n, w)
+  end subroutine go
+end module user_mod
+""")
+    frontend = FortranFrontend()
+    unit = next(u for u in frontend.discover(tmp_path) if u.uid == "fortran:user_mod")
+    facts = frontend.analyze(unit, tmp_path)
+    candidate = NumpyTranslation().apply(unit, facts, {"root": str(tmp_path)})
+    verdict = rwset().check(unit, candidate, tmp_path, LocalExecutor(), {})
+    assert verdict.passed, verdict.detail

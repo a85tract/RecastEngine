@@ -138,6 +138,21 @@ def _normalise(reason: str) -> str:
     return reason[:90]
 
 
+def _stable(value: Any) -> Any:
+    """``value`` without how a reference that could not be compared died.
+
+    A Fortran that reads storage nothing set stops on whatever the stack held:
+    a bounds error with another extent on every run, or a segmentation fault.
+    That no draw could be compared is the record; the way each one ended is not.
+    """
+    if isinstance(value, dict):
+        return {k: _stable(v) for k, v in value.items()}
+    if not isinstance(value, str):
+        return value
+    value = re.sub(r"(attempt\(s\)|were declined) \([^()]*\)", r"\1", value)
+    return re.sub(r"(attempt\(s\)): reference aborted:.*", r"\1", value, flags=re.S)
+
+
 def run_case(name: str) -> dict[str, Any]:
     from recast.cli import _recipe
     from recast.run import run_recipe
@@ -167,9 +182,11 @@ def run_case(name: str) -> dict[str, Any]:
             entry.setdefault("verdicts", {})[verdict.verifier] = {
                 "passed": verdict.passed,
                 "metrics": {
-                    k: v for k, v in (verdict.metrics or {}).items() if not isinstance(v, list)
+                    k: _stable(v)
+                    for k, v in (verdict.metrics or {}).items()
+                    if not isinstance(v, list)
                 },
-                "detail": (verdict.detail or "")[:160],
+                "detail": _stable(verdict.detail or "")[:160],
             }
         record["units"][unit_run.unit.uid] = entry
     record["refusals"] = reasons.most_common()

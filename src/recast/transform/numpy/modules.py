@@ -37,9 +37,9 @@ from typing import Any
 
 from recast import references
 from recast.errors import ConfigError
-from recast.fortran._parse import f03, parse, walk
+from recast.fortran._parse import parse
 from recast.fortran.expr import int_div
-from recast.fortran.interface import emit_name, subprogram_key
+from recast.fortran.interface import UNCOMPUTED_REAL_KINDS, emit_name, subprogram_key
 from recast.transform.numpy import runtime
 from recast.transform.numpy.constants import constant_expression
 from recast.transform.numpy.subprograms import Subprograms
@@ -49,6 +49,7 @@ __all__ = ["Modules"]
 
 STATE_DTYPES = {
     "float64": "np.float64",
+    "float32": "np.float32",
     "int32": "np.int32",
     "bool": "np.bool_",
     "str": "object",
@@ -57,6 +58,27 @@ STATE_DTYPES = {
 this is what the pipeline recognized here, and a float32 module array in the
 corpus would have silently become float64 -- so it must keep doing so until
 a gate says otherwise."""
+
+ZERO_STATE = {
+    "float64": "np.float64(0.0)",
+    "float32": "np.float32(0.0)",
+    "int32": "np.int32(0)",
+    "int64": "np.int64(0)",
+    "bool": "False",
+    "str": "''",
+}
+"""What a plain scalar module variable holds before anything writes it:
+static storage of its declared type, as the reference's SAVE storage is."""
+
+TABLE_INIT = re.compile(r"^(?:reshape\s*\(\s*)?\(/(?P<items>.*?)/\)(?P<rest>.*)$", re.I | re.S)
+"""An array constructor, bare or as the first argument of RESHAPE; ``rest``
+is whatever follows the constructor (RESHAPE's shape, and an ORDER= or PAD=
+this does not fold)."""
+
+RESHAPE_TAIL = re.compile(r"\s*(?:,\s*(?:\(/[^/]*/\)|\[[^\]]*\])\s*\))?\s*", re.S)
+"""What may follow the constructor: nothing, or RESHAPE's shape argument
+alone -- the declared shape is the one used, and an ORDER= or PAD= is
+refused rather than folded wrong."""
 
 INTEGER_TEXT = re.compile(r"-?\s*\d+")
 INTEGER_KIND_TEXT = re.compile(r"(-?\s*\d+)_\w+")
@@ -67,6 +89,15 @@ REAL_TEXT = re.compile(r"-?\s*(?:\d+\.?\d*|\.\d+)(?:[ed][+-]?\d+)?(?:_\w+)?", re
 CHARACTER_TEXT = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 SAVE_ARRAY_REFUSAL = "save-init array module state translated as scalar"
+
+SCALAR_DATA = {
+    "float64": "np.float64",
+    "float32": "np.float32",
+    "int32": "np.int32",
+    "int64": "np.int64",
+    "bool": "bool",
+}
+"""A module scalar a DATA statement initialises, at its declared type."""
 
 
 def _character_literal(fortran: str) -> str:
@@ -90,7 +121,14 @@ def _character_literal(fortran: str) -> str:
 
 ARRAY_TEXT = re.compile(r"\(/.*?/\)", re.S)
 DIVISION_TEXT = re.compile(r"-?\s*(?:\d+\.?\d*|\.\d+)(?:_\w+)?\s*/\s*(?:\d+\.?\d*|\.\d+)(?:_\w+)?")
-MARKER = re.compile(r"^    # (B\d{3}) <- ")
+MARKER = re.compile(r"^ +# (B\d{3}) <- ")
+"""A block's marker comment, at whatever depth the block was emitted. Inside
+a goto region every block sits one level deeper than the function body, its
+marker included; anchored at exactly four spaces, the scan below missed those
+markers, so the block *before* a backward-goto region (NJOY's ``dldata``:
+``call tpidio`` right before label 110) spanned to the end of the function and
+carried the region's reads and writes at the read/write gate, while the
+region's own blocks fell through to their emission-time numbers."""
 DEFINITION = re.compile(r"^def (\w+)\(")
 STATE_REFUSAL = re.compile(r"^(\w+) = None  # AGENT_QUEUE: ")
 """The one line a refused module-state binding emits, at module scope. Its
@@ -139,8 +177,8 @@ class Modules:
     def render(self, source: Path) -> tuple[str, list[dict[str, Any]]]:
         """The complete generated file, and the block report with its
         ``py_lines`` re-based to final-file line numbers."""
-        nodes = self._subprogram_nodes(source)
-        body, report = self.body(nodes)
+        nodes = self._subprogram_nodes(source, self.subprograms.record["module"])
+        body, report = self.body(nodes, self.module_data(source))
         text = self.header(body) + "\n".join(body) + self._submodule_exports()
         self._rebase(text, report)
         return text, report
@@ -246,21 +284,26 @@ class Modules:
         pieces.append("")
         return "\n".join(pieces)
 
-    def body(self, nodes: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    def body(
+        self, nodes: dict[str, Any], data: dict[str, list[str]] | None = None
+    ) -> tuple[list[str], list[dict[str, Any]]]:
         """Factories, module state, and every subprogram, in the pipeline's
-        order -- the part of the file the differential compares byte-for-byte."""
+        order -- the part of the file the differential compares byte-for-byte.
+        ``data``: what the module's DATA statements put in its variables
+        (``module_data``)."""
         lines: list[str] = []
         report: list[dict[str, Any]] = []
         semantics_types = self._all_types()
         for type_name, components in semantics_types.items():
             lines.extend(self._factory(type_name, components))
         for state in self.subprograms.record["module_state"]:
-            lines.extend(self._state(state, report))
+            lines.extend(self._state(state, report, (data or {}).get(str(state["name"]).lower())))
         lines.append("")
         # Ahead of the subprograms, the way the source declares a procedure
         # ahead of the code that calls it -- and so the last subprogram's span
         # still ends at the end of the file (``_rebase``).
         lines.extend(references.python_for(self._reference_externals()))
+        saved_at = len(lines)
         for record in self.subprograms.record["subprograms"]:
             node = nodes.get(subprogram_key(record))
             if node is None:
@@ -276,6 +319,19 @@ class Modules:
             rendered, entries = self.subprograms.render(node, subprogram_key(record))
             lines.extend(rendered)
             report.extend(entries)
+        # The subprograms' SAVEd locals, module state initialised once, ahead
+        # of every function (``Subprograms.saved_inits``).
+        saved = [
+            line
+            for record in self.subprograms.record["subprograms"]
+            for line in self.subprograms.saved_inits.get(subprogram_key(record), ())
+        ]
+        if saved:
+            lines[saved_at:saved_at] = [
+                "# SAVEd locals: kept between calls as <subprogram>__<local>",
+                *saved,
+                "",
+            ]
         return lines, report
 
     # -- procedures declared here and defined nowhere --------------------------
@@ -369,7 +425,11 @@ class Modules:
             elif component.get("init"):
                 lines.append(f"    o.{safe} = {self._component_default(component, shape)}")
             elif shape is not None:
-                lines.append(f"    o.{safe} = np.zeros(({shape},))")
+                # an integer component holds integers (the twister's
+                # ``state``): a float64 buffer is not its storage
+                dtype = component.get("dtype")
+                typed = f", dtype=np.{dtype}" if dtype in ("int32", "int64") else ""
+                lines.append(f"    o.{safe} = np.zeros(({shape},){typed})")
             elif dims:
                 lines.append(f"    o.{safe} = None")
             elif component["dtype"] in ("float64", "float32"):
@@ -378,8 +438,27 @@ class Modules:
                 lines.append(f"    o.{safe} = 0")
             elif component["dtype"] == "bool":
                 lines.append(f"    o.{safe} = False")
+            elif component["dtype"] == "str":
+                # A character component is blank storage from the start,
+                # as a character module scalar is; ``None`` met the first
+                # ``len_trim`` on it.
+                lines.append(f"    o.{safe} = ''")
+            elif (
+                (derived := DERIVED_TYPE.match(str(component["dtype"]))) is not None
+                and derived.group(1).lower() in self._all_types()
+                and not component.get("pointer")
+                and not component.get("allocatable")
+            ):
+                # ``type(t) :: c``: the component record exists with the
+                # record around it, as Fortran has it; ``None`` met the
+                # first ``obj%c%n = ...`` (Duo's ``sym%CII%Noper = 0``).
+                lines.append(f"    o.{safe} = _make_{derived.group(1).lower()}()")
             else:
                 lines.append(f"    o.{safe} = None")
+        pointers = [pysafe(n) for n, c in components.items() if c.get("pointer")]
+        if pointers:
+            # assignment of the record copies their association (``_copy_derived``)
+            lines.append(f"    o._f_pointers = {tuple(pointers)!r}")
         lines.append("    return o")
         lines.append("")
         return lines
@@ -457,7 +536,10 @@ class Modules:
     # -- module state ---------------------------------------------------------
 
     def _state(
-        self, state: dict[str, Any], report: list[dict[str, Any]] | None = None
+        self,
+        state: dict[str, Any],
+        report: list[dict[str, Any]] | None = None,
+        data: list[str] | None = None,
     ) -> list[str]:
         # Policy: module state the renderer cannot honestly initialize keeps
         # its None binding (the module must import for anything else to be
@@ -480,6 +562,15 @@ class Modules:
             return [f"{pysafe(state['name'])} = None  # AGENT_QUEUE: {reason}"]
 
         parameters = {p["name"] for p in self.subprograms.record["module_parameters"]}
+        if state.get("dtype") in UNCOMPUTED_REAL_KINDS:
+            # A saved real of a kind past double: this renderer has no
+            # arithmetic at that width, and a float64 buffer under the name
+            # would be read and written at the wrong precision by every
+            # routine that touches it, with nothing to say so.
+            return _refuse(
+                f"module state {state['name']} is real kind {state['dtype']}, wider than "
+                "double precision; this translation has no arithmetic at that width"
+            )
         # A private scalar one public argument-less setter fixes to a
         # constant (the record's ``constant_state``) starts at that constant:
         # it is what the run's init leaves there, and a ``None`` for the
@@ -501,21 +592,59 @@ class Modules:
         # PDF_N_THETA-long buffer, and ``lq = False`` for an array of
         # logicals. An array-constructor init and ``null()`` still take the
         # scalar path below, which is where they belong.
-        if state.get("dims") and not lowered.startswith("(/") and lowered != "null()":
+        table = TABLE_INIT.match(initializer)
+        if state.get("dims") and (table or not lowered.startswith("(/")) and lowered != "null()":
             if all(d["ub"] is not None for d in state["dims"]):
                 extents = []
                 renderable = True
                 for dim in state["dims"]:
-                    text = dim["ub"]
-                    if re.fullmatch(r"\d+", text):
-                        extents.append(text)
-                    elif text.lower() in parameters:
-                        extents.append(text.upper())
-                    else:
+                    extent = self._extent(dim, parameters)
+                    if extent is None:
                         renderable = False
+                        break
+                    extents.append(extent)
                 if renderable:
-                    dtype = STATE_DTYPES.get(state["dtype"], "np.float64")
                     shape = ", ".join(extents)
+                    derived = DERIVED_TYPE.match(str(state.get("dtype", "")))
+                    if derived and not initializer:
+                        # An array of a derived type: the records exist the
+                        # moment the array does, each at its components'
+                        # defaults (Phantom's warning database,
+                        # ``type(warningdb_entry) :: warningdb(maxwarningdb)``,
+                        # whose first write is ``warningdb(j)%wherefrom = ''``).
+                        # A zero buffer of float64 here was the one binding
+                        # that did not follow the declared type.
+                        records = self._record_array(derived.group(1), extents)
+                        return [
+                            f"{pysafe(state['name'])} = {records}  # module array state "
+                            f"({state['dtype']}), records set by init"
+                        ]
+                    if derived:
+                        return _refuse(f"{SAVE_ARRAY_REFUSAL} (init {initializer!r})")
+                    dtype = STATE_DTYPES.get(state["dtype"], "np.float64")
+                    if table:
+                        # A whole table in the declaration -- an array
+                        # constructor, or RESHAPE of one to the declared
+                        # shape: the elements in column-major order, the
+                        # way Fortran fills the array (RAMSES's cooling
+                        # coefficients, a DATA-style parameter table).
+                        values = self._table_values(table.group("items"), dtype)
+                        if values is None or not RESHAPE_TAIL.fullmatch(table.group("rest")):
+                            return _refuse(f"{SAVE_ARRAY_REFUSAL} (init {initializer!r})")
+                        return [
+                            f"{state['name']} = np.array([{values}], dtype={dtype})"
+                            f".reshape(({shape},), order='F')  # module array state (save-init)"
+                        ]
+                    if dtype == "object" and CHARACTER_TEXT.fullmatch(initializer):
+                        # A CHARACTER array save-initialised to one constant
+                        # (qneg's ``qneg_warn_labels(num_bins) = ''``): every
+                        # element starts at that text, held as a scalar
+                        # CHARACTER state holds its own (``tag = 'abc'``).
+                        return [
+                            f"{state['name']} = np.full(({shape},), "
+                            f"{_character_literal(initializer)}, dtype=object)"
+                            "  # module array state (str, save-init)"
+                        ]
                     fill = self._broadcast_fill(lowered, parameters)
                     if fill is not None:
                         # Fortran broadcasts a scalar save-init across the
@@ -524,6 +653,20 @@ class Modules:
                             f"{state['name']} = np.full(({shape},), {fill}, "
                             f"dtype={dtype})  # module array state (save-init)"
                         ]
+                    if not initializer and data and dtype != "object":
+                        size = 1
+                        for extent in extents:
+                            size = size * int(extent) if extent.isdigit() else -1
+                        if size < 0 or size == len(data):
+                            # A module DATA statement (CARMA sulfate_utils'
+                            # ``data dnc0 / 1._f, 1.13185_f, ... /``): the
+                            # table's initial values, in array element order.
+                            # A zero buffer here was what a NumPy callee read
+                            # whenever no call carried the table in.
+                            return [
+                                f"{state['name']} = np.array([{', '.join(data)}], dtype={dtype})"
+                                f".reshape(({shape},), order='F')  # module array state (DATA)"
+                            ]
                     if not initializer:
                         # No init: a zero buffer, filled by the module's init
                         # routine (Fortran SAVE semantics).
@@ -559,6 +702,10 @@ class Modules:
             value = self._state_value(state, parameters)
             if value.startswith("None  # TODO"):
                 return _refuse(f"module-state initializer not renderable: {state['init_expr']!r}")
+            if state.get("dtype") == "float32" and not value.startswith(("None", "'", '"')):
+                # real(4) module state holds the binary32 its initializer
+                # rounds to, as the Fortran's static storage does
+                value = f"np.float32({value.split('  #')[0]})"
             return [
                 f"{pysafe(state['name'])} = {value}  # module state "
                 f"({state['dtype']}), Fortran save-init"
@@ -570,6 +717,25 @@ class Modules:
             return [
                 f"{pysafe(state['name'])} = {factory}  # module state "
                 f"({state['dtype']}), set by init"
+            ]
+        zero = ZERO_STATE.get(str(state.get("dtype", "")))
+        typed = SCALAR_DATA.get(str(state.get("dtype", "")))
+        if data and len(data) == 1 and typed and not state.get("dims") and not state.get("pointer"):
+            # ``data x / 2.5 /``: the variable starts at its DATA value
+            return [
+                f"{pysafe(state['name'])} = {typed}({data[0]})  # module state "
+                f"({state['dtype']}), DATA"
+            ]
+        if zero is not None and not state.get("pointer") and not state.get("allocatable"):
+            # A plain scalar without an initializer is static storage: it
+            # exists at its declared type from the start, and holds a zero
+            # until an init routine, a namelist read or the gate's ``setup``
+            # writes it (a namelist default the reference's static storage
+            # holds too). ``None`` here reached the first arithmetic on it
+            # as a TypeError from every kernel that reads run-time state.
+            return [
+                f"{pysafe(state['name'])} = {zero}  # module state ({state['dtype']}), "
+                "zero until set by init"
             ]
         return [f"{pysafe(state['name'])} = None  # module state ({state['dtype']}), set by init"]
 
@@ -597,6 +763,75 @@ class Modules:
         if length.lower() in parameters:
             return f"({value!r}).ljust({length.upper()})[:{length.upper()}]"
         return None
+
+    def _record_array(self, type_name: str, extents: list[str]) -> str:
+        """An explicit-shape array of a derived type as ``_derived_records``:
+        an object array at the declared shape whose records are built on
+        first access by the module's or a companion's factory when the type
+        is known here, by a bare record otherwise (the scalar path's choice
+        for a type nothing here defines). Built lazily because a record is
+        kilobytes of Python and a table can be declared 216000 long."""
+        name = type_name.lower()
+        factory = f"_make_{name}" if name in self._all_types() else "_new_derived"
+        return f"_derived_records({factory}, ({', '.join(extents)},))"
+
+    def _extent(self, dim: dict[str, Any], parameters: set[str]) -> str | None:
+        """A Python expression for one declared extent, or ``None``.
+
+        Digits, the module's own parameters (spelled as the constants the
+        module emits), a parameter of a companion module (spelled the way
+        the emitter spells every use-imported name, ``_sizes.NPARS``), and
+        ``+ - *`` over those; a lower bound other than 1 widens the extent.
+        """
+        upper = self._bound(str(dim["ub"]), parameters)
+        if upper is None:
+            return None
+        lower_text = str(dim.get("lb") or "1").strip()
+        if lower_text == "1":
+            return upper
+        lower = self._bound(lower_text, parameters)
+        if lower is None:
+            return None
+        return f"({upper}) - ({lower}) + 1"
+
+    def _bound(self, text: str, parameters: set[str]) -> str | None:
+        text = text.strip()
+        if re.fullmatch(r"-?\d+", text):
+            return text
+        if not re.fullmatch(r"[\w\s()+\-*]+", text):
+            return None
+        spelled = text
+        for name in sorted(set(re.findall(r"[A-Za-z_]\w*", text)), key=len, reverse=True):
+            lowered = name.lower()
+            if lowered in parameters:
+                spelling = lowered.upper()
+            elif lowered in self.subprograms.companion_globals:
+                spelling = self.subprograms.companion_globals[lowered]
+            else:
+                return None
+            spelled = re.sub(rf"\b{re.escape(name)}\b", spelling, spelled)
+        return spelled
+
+    @staticmethod
+    def _table_values(items_text: str, dtype: str) -> str | None:
+        """The elements of an array constructor as Python literals, or
+        ``None`` for an element that is not a plain literal."""
+        items = [item.strip() for item in items_text.split(",") if item.strip()]
+        if not items:
+            return None
+        rendered: list[str] = []
+        for item in items:
+            lowered = item.lower()
+            if lowered in (".true.", ".false."):
+                rendered.append("True" if lowered == ".true." else "False")
+            elif INTEGER_TEXT.fullmatch(lowered) and dtype != "np.float64":
+                rendered.append(lowered.replace(" ", ""))
+            elif REAL_TEXT.fullmatch(lowered) or INTEGER_TEXT.fullmatch(lowered):
+                base = lowered.replace(" ", "").split("_")[0].replace("d", "e")
+                rendered.append(f"np.float64('{base}')" if dtype == "np.float64" else base)
+            else:
+                return None
+        return ", ".join(rendered)
 
     def _broadcast_fill(self, expression: str, parameters: set[str]) -> str | None:
         """A scalar initializer simple enough to broadcast, or ``None``.
@@ -785,6 +1020,14 @@ class Modules:
                     # OPEN asks of it. The harness that supplies arguments has
                     # to know a scratch path from a message.
                     entry["path"] = argument["path"]
+                if argument.get("dtype") == "str":
+                    # The declared length (``8``, ``*``, a parameter's name)
+                    # sizes the string a harness draws, and the literals the
+                    # body compares the dummy against are the spellings that
+                    # reach past its default arm.
+                    entry["char_len"] = argument.get("char_len")
+                    if argument.get("literals"):
+                        entry["literals"] = list(argument["literals"])
                 if argument.get("buffer") and self.subprograms.buffer_out_arrays:
                     # The caller's storage: a harness has to pass one in.
                     entry["buffer"] = True
@@ -801,6 +1044,14 @@ class Modules:
                 "args": arguments,
                 "result": subprogram.get("result"),
                 "result_dtype": subprogram.get("result_dtype"),
+                # An internal procedure's host variables, the trailing
+                # parameters the signature adds after the dummies: a harness
+                # replaying a recorded call binds them by these names.
+                **(
+                    {"host_vars": list(subprogram["host_vars"])}
+                    if subprogram.get("host_vars")
+                    else {}
+                ),
                 # What the body's own entry checks say its dummies' shapes
                 # must be. An assumed-shape dummy declares neither extent, so
                 # for a harness that has to supply one this is the only
@@ -855,13 +1106,104 @@ class Modules:
     # -- plumbing -------------------------------------------------------------
 
     @staticmethod
-    def _subprogram_nodes(source: Path) -> dict[str, Any]:
-        tree = parse(source)
-        found = walk(tree, f03.Module)
-        scope = found[0] if found else tree
-        from recast.fortran.frontend import _subprograms_of
+    def _subprogram_nodes(source: Path, module: str | None = None) -> dict[str, Any]:
+        """``{name: definition node}`` for the program unit the record
+        describes: the module called ``module`` (the file's first program
+        unit when none is named), found the way the interface extractor
+        found it, so the two cannot disagree.
 
+        Taking the file's first module instead left every subprogram of a
+        second module in the same file without a parse node: RRTMG's
+        mcica_random_numbers.f90 holds MersenneTwister and then
+        mcica_random_numbers, and translating the second raised on its first
+        function.
+        """
+        from recast.fortran.frontend import _subprograms_of
+        from recast.fortran.interface import _scope_of
+
+        _name, _spec, scope = _scope_of(parse(source), source, module)
         return dict(_subprograms_of(scope))
+
+    def module_data(self, source: Path) -> dict[str, list[str]]:
+        """``{variable: [value, ...]}``: what the module's DATA statements put
+        in its variables before the program starts (F2018 8.6.7), each value
+        a Python expression at the literal's own kind, in array element order.
+
+        Folded where the statement names whole variables and its values are
+        literals (an integer repeat count allowed); a single-precision
+        literal stays one (``np.float32('0.1')``), widened only by the
+        variable's dtype, as the compiler stores it. A statement folded
+        otherwise names nothing here and its variables keep the zero buffer
+        the module's init routine is assumed to fill."""
+        from recast.fortran._parse import f03, walk
+        from recast.fortran.interface import _scope_of
+
+        _name, spec, _scope = _scope_of(parse(source), source, self.subprograms.record["module"])
+        found: dict[str, list[str]] = {}
+        if spec is None:
+            return found
+        kinds = {
+            str(k).lower(): str(v)
+            for k, v in (self.subprograms.record.get("kind_map") or {}).items()
+        }
+        default_real = self.subprograms._default_real()
+
+        def real(text: str, kind: Any) -> str | None:
+            digits = text.lower().replace(" ", "")
+            if kind is not None:
+                width = str(kind).lower()
+                dtype = {"4": "float32", "8": "float64"}.get(width) or kinds.get(width)
+            elif "d" in digits:
+                dtype = "float64"
+            else:
+                dtype = default_real
+            if dtype not in ("float32", "float64"):
+                return None
+            return f"np.{dtype}('{digits.replace('d', 'e')}')"
+
+        def value(node: Any) -> str | None:
+            if isinstance(node, f03.Int_Literal_Constant | f03.Signed_Int_Literal_Constant):
+                return str(int(str(node.children[0])))
+            if isinstance(node, f03.Real_Literal_Constant | f03.Signed_Real_Literal_Constant):
+                return real(str(node.children[0]), node.children[1])
+            if isinstance(node, f03.Logical_Literal_Constant):
+                return "True" if str(node.children[0]).upper() == ".TRUE." else "False"
+            if isinstance(node, f03.Level_2_Unary_Expr) and str(node.children[0]) in "+-":
+                inner = value(node.children[1])
+                return None if inner is None else f"{node.children[0]}{inner}"
+            return None
+
+        for group in walk(spec, f03.Data_Stmt_Set):
+            objects, values = group.children
+            names = [str(o).lower() for o in getattr(objects, "children", None) or [objects]]
+            if not all(
+                isinstance(o, f03.Name) for o in getattr(objects, "children", None) or [objects]
+            ):
+                continue
+            rendered: list[str] = []
+            for item in getattr(values, "children", None) or [values]:
+                repeat, node = 1, item
+                if isinstance(item, f03.Data_Stmt_Value):
+                    count, node = item.children
+                    if count is not None:
+                        if not isinstance(count, f03.Int_Literal_Constant):
+                            rendered = []
+                            break
+                        repeat = int(str(count.children[0]))
+                text = value(node)
+                if text is None:
+                    rendered = []
+                    break
+                rendered.extend([text] * repeat)
+            if not rendered:
+                continue
+            if len(names) == 1:
+                found[names[0]] = rendered
+            elif len(names) == len(rendered):
+                # ``data a, b / 1, 2 /``: one scalar each
+                for name, text in zip(names, rendered, strict=True):
+                    found[name] = [text]
+        return found
 
     def _rebase(self, text: str, report: list[dict[str, Any]]) -> None:
         """Rewrite every entry's ``py_lines`` as final-file line numbers.

@@ -47,6 +47,61 @@ _trees: dict[tuple[str, str], Any] = {}
 # the spec-list carries no type information.
 _IMPLICIT_NONE_SPEC = re.compile(r"(?im)^([ \t]*implicit[ \t]+none)[ \t]*\([^)]*\)[ \t]*$")
 
+# ``procedure :: twigs, small_branches, trunks`` -- one type-bound statement
+# binding several names -- is what gfortran and every other compiler accept
+# for a type's CONTAINS part, and fparser2 0.2.5's ``Specific_Binding`` takes
+# exactly one binding name (F2008 R448 spells one; the list is the common
+# extension). The statement is rewritten as the one-binding statements it
+# abbreviates, joined by ``;`` on the *same* line, so every line number the
+# analysis reports still names the line the source has. Only inside
+# ``type ... contains ... end type``: a ``procedure(iface), pointer :: p, q``
+# before the CONTAINS is a component declaration, which fparser reads as a
+# list already.
+_TYPE_STMT = re.compile(r"^[ \t]*type[ \t]*(?:,|::|[ \t]+[a-z_])", re.I)
+_END_TYPE_STMT = re.compile(r"^[ \t]*end[ \t]*type\b", re.I)
+_CONTAINS_STMT = re.compile(r"^[ \t]*contains[ \t]*(!.*)?$", re.I)
+_PROCEDURE_BINDING = re.compile(
+    r"^(?P<indent>[ \t]*)"
+    # ``procedure``, an optional ``(interface-name)``, any binding attributes.
+    r"(?P<head>procedure[ \t]*(?:\([^)]*\))?"
+    r"(?:[ \t]*,[ \t]*[a-z_]\w*(?:[ \t]*\([^)]*\))?)*[ \t]*::)"
+    r"[ \t]*(?P<names>[^!&]*?)[ \t]*(?P<tail>!.*)?$",
+    re.I,
+)
+
+
+def _split_type_bound_lists(text: str) -> str:
+    """Every multi-binding ``procedure`` statement of a type's CONTAINS part
+    rewritten as one statement per binding, joined by ``;`` on its line."""
+    lines = text.split("\n")
+    in_type = False
+    in_contains = False
+    changed = False
+    for index, line in enumerate(lines):
+        if not in_type:
+            if _TYPE_STMT.match(line) and not re.match(r"^[ \t]*type[ \t]*\(", line, re.I):
+                in_type, in_contains = True, False
+            continue
+        if _END_TYPE_STMT.match(line):
+            in_type = False
+            continue
+        if _CONTAINS_STMT.match(line):
+            in_contains = True
+            continue
+        if not in_contains:
+            continue
+        match = _PROCEDURE_BINDING.match(line)
+        if match is None:
+            continue
+        names = [n.strip() for n in match.group("names").split(",")]
+        if len(names) < 2 or not all(names):
+            continue
+        head = match.group("head")
+        joined = "; ".join(f"{head} {name}" for name in names)
+        lines[index] = f"{match.group('indent')}{joined} {match.group('tail') or ''}".rstrip()
+        changed = True
+    return "\n".join(lines) if changed else text
+
 
 def walk(node: Any, types: Any = object) -> list[Any]:
     """Every node of the given types under ``node``, in source order.
@@ -106,7 +161,7 @@ def parse(path: Path, *, std: str = STD) -> Any:
     tree = _trees.get(key)
     if tree is None:
         text = path.read_text(errors="replace")
-        normalized = _IMPLICIT_NONE_SPEC.sub(r"\1", text)
+        normalized = _split_type_bound_lists(_IMPLICIT_NONE_SPEC.sub(r"\1", text))
         if normalized != text:
             # A rewritten source has to be read as a string; the include path
             # the file reader derives from the file's own directory is handed

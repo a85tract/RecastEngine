@@ -415,7 +415,9 @@ def test_a_component_of_a_type_in_sight_still_decides(tmp_path: Path) -> None:
     )
     call = walk(parse(src), f03.Call_Stmt)[0]
     actuals = list(call.children[1].children)
-    assert sem._signature(actuals[0]) == (0, False, None)
+    # The component's declaration is in its type, and dispatch reads it:
+    # a REAL, rank 0, definitely not integral.
+    assert sem._signature(actuals[0]) == (0, False, "float64")
     with pytest.raises(semantics.AmbiguousDispatch, match="no match"):
         sem.dispatch("normalize", actuals)
 
@@ -472,3 +474,318 @@ def test_a_computed_actual_keeps_the_type_its_expression_settles(
     sem = semantics.for_subprogram(interface.extract(src, kind_assumptions=KINDS), "go")
     actuals = list(f03.Actual_Arg_Spec_List(expression).children)
     assert sem.dispatch("takes", actuals) == specific
+
+
+# --- dispatch over actuals the resolver has to type for itself ---------------
+
+
+TYPED_SETTERS = """\
+module put_mod
+  use consts_mod, only: zero_r8, n_default
+  implicit none
+  integer, parameter :: r8 = selected_real_kind(15)
+  type params_t
+    logical :: flag
+    real(r8) :: ri_crit
+  end type params_t
+  interface put
+    module procedure put_real, put_int, put_logical
+  end interface put
+contains
+  subroutine drive(p)
+    type(params_t), intent(inout) :: p
+    call put('ri_crit', 0.3_r8, p)
+    call put('flag', .true., p)
+    call put('n', 0, p)
+    call put('ri_crit', p%ri_crit, p)
+    call put('flag', p%flag, p)
+    call put('ri_crit', zero_r8, p)
+    call put('n', n_default, p)
+  end subroutine drive
+  subroutine put_real(name, val, p)
+    character(len=*), intent(in) :: name
+    real(r8), intent(in) :: val
+    type(params_t), intent(inout) :: p
+    p%ri_crit = val
+  end subroutine put_real
+  subroutine put_int(name, val, p)
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: val
+    type(params_t), intent(inout) :: p
+    p%ri_crit = real(val, r8)
+  end subroutine put_int
+  subroutine put_logical(name, val, p)
+    character(len=*), intent(in) :: name
+    logical, intent(in) :: val
+    type(params_t), intent(inout) :: p
+    p%flag = val
+  end subroutine put_logical
+end module put_mod
+"""
+
+CONSTS_MOD = """\
+module consts_mod
+  implicit none
+  integer, parameter :: r8 = selected_real_kind(15)
+  real(r8), parameter :: zero_r8 = 0.0_r8
+  integer, parameter :: n_default = 4
+end module consts_mod
+"""
+
+SETTER_EXPECTED = [
+    "put_real",  # a real literal with a kind suffix
+    "put_logical",  # a logical literal
+    "put_int",  # an integer literal
+    "put_real",  # a REAL component, typed through its type definition
+    "put_logical",  # a LOGICAL component
+    "put_real",  # a use-imported real constant
+    "put_int",  # a use-imported integer constant
+]
+
+
+def _calls_of(src: Path, sub: str) -> list[list[Any]]:
+    body = next(
+        s
+        for s in walk(parse(src), f03.Subroutine_Subprogram)
+        if str(walk(s, f03.Subroutine_Stmt)[0].children[1]).lower() == sub
+    )
+    return [list(call.children[1].children) for call in walk(body, f03.Call_Stmt)]
+
+
+def test_same_arity_specifics_are_told_apart_by_the_actuals_type(tmp_path: Path) -> None:
+    """CVMix's ``cvmix_put_kpp`` has REAL, INTEGER and LOGICAL specifics
+    that differ only in ``val``, and the init routines call it with a
+    literal, a component or a use-imported constant. A literal's kind is
+    its own declaration, a component's is in its type, and a companion's
+    parameter has one too; none of them constrained the call before, and
+    every setter was "ambiguous between real and logical"."""
+    src = tmp_path / "put_mod.f90"
+    src.write_text(TYPED_SETTERS)
+    consts = tmp_path / "consts_mod.f90"
+    consts.write_text(CONSTS_MOD)
+    companion = interface.extract(consts, kind_assumptions=KINDS)
+    sem = semantics.for_subprogram(
+        interface.extract(src, kind_assumptions=KINDS), "drive", companions=(companion,)
+    )
+    resolved = [sem.dispatch("put", actuals) for actuals in _calls_of(src, "drive")]
+    assert resolved == SETTER_EXPECTED
+
+
+def test_a_constants_module_types_a_use_imported_actual(tmp_path: Path) -> None:
+    """The same constants reached as a *constants module* rather than as a
+    companion: the frontend records their declared dtypes on the unit, and
+    dispatch reads that table. A real of unstated width is still a REAL."""
+    src = tmp_path / "put_mod.f90"
+    src.write_text(TYPED_SETTERS)
+    sem = semantics.for_subprogram(
+        interface.extract(src, kind_assumptions=KINDS),
+        "drive",
+        imported_dtypes={"zero_r8": "real", "n_default": "int"},
+    )
+    resolved = [sem.dispatch("put", actuals) for actuals in _calls_of(src, "drive")]
+    assert resolved == SETTER_EXPECTED
+
+
+def test_a_use_imported_constant_nobody_typed_is_still_a_wildcard(tmp_path: Path) -> None:
+    src = tmp_path / "put_mod.f90"
+    src.write_text(TYPED_SETTERS)
+    sem = semantics.for_subprogram(interface.extract(src, kind_assumptions=KINDS), "drive")
+    calls = _calls_of(src, "drive")
+    with pytest.raises(semantics.AmbiguousDispatch, match="ambiguous"):
+        sem.dispatch("put", calls[5])
+
+
+POINTER_ALLOCATOR = """\
+module coords_mod
+  implicit none
+  integer, parameter :: dp = kind(1.d0)
+  integer, parameter :: sp = kind(1.0)
+  type geometry_t
+    real(dp), dimension(:,:), pointer :: thck => null()
+    real(sp), dimension(:,:), pointer :: thck_s => null()
+    integer, dimension(:), pointer :: mask => null()
+    real(dp), dimension(:,:,:), pointer :: flwa => null()
+  end type geometry_t
+  type model_t
+    type(geometry_t) :: geometry
+  end type model_t
+  interface allocate_field
+    module procedure allocate_d, allocate_s, allocate_i, allocate_d3
+  end interface allocate_field
+contains
+  subroutine drive(model, upn)
+    type(model_t), intent(inout) :: model
+    integer, intent(in) :: upn
+    call allocate_field(model%geometry%thck)
+    call allocate_field(model%geometry%thck_s)
+    call allocate_field(model%geometry%mask)
+    call allocate_field(upn, model%geometry%flwa)
+  end subroutine drive
+  subroutine allocate_d(field)
+    real(dp), dimension(:,:), pointer :: field
+    allocate(field(2, 2))
+    field = 0.d0
+  end subroutine allocate_d
+  subroutine allocate_s(field)
+    real(sp), dimension(:,:), pointer :: field
+    allocate(field(2, 2))
+    field = 0.0
+  end subroutine allocate_s
+  subroutine allocate_i(field)
+    integer, dimension(:), pointer :: field
+    allocate(field(2))
+    field = 0
+  end subroutine allocate_i
+  subroutine allocate_d3(nup, field)
+    integer, intent(in) :: nup
+    real(dp), dimension(:,:,:), pointer :: field
+    allocate(field(nup, 2, 2))
+    field = 0.d0
+  end subroutine allocate_d3
+end module coords_mod
+"""
+
+
+def test_a_pointer_dummy_takes_a_nested_component_of_its_rank_and_kind(tmp_path: Path) -> None:
+    """CISM's ``coordsystem_allocate`` is a generic over POINTER dummies of
+    ranks one to three, called some 250 times with a pointer component of
+    the model object (``model%geometry%thck``). A bare component ranked
+    scalar and typed nothing, so no specific matched. The component's
+    declaration is in its type, two links down; dispatch follows them."""
+    src = tmp_path / "coords_mod.f90"
+    src.write_text(POINTER_ALLOCATOR)
+    sem = semantics.for_subprogram(interface.extract(src, kind_assumptions=KINDS), "drive")
+    calls = _calls_of(src, "drive")
+    assert sem._signature(calls[0][0]) == (2, False, "float64")
+    assert [sem.dispatch("allocate_field", actuals) for actuals in calls] == [
+        "allocate_d",
+        "allocate_s",
+        "allocate_i",
+        "allocate_d3",
+    ]
+    # ``rank`` itself keeps its scalar answer for a bare component: only
+    # dispatch reads the declared shape.
+    assert sem.rank(calls[0][0]) == 0
+
+
+KIND_NUMBER_SPECIFICS = """\
+module dist_mod
+  implicit none
+  interface dist
+    module procedure dist_r4, dist_r8
+  end interface dist
+contains
+  subroutine drive(x4, x8, y)
+    real(4), intent(in) :: x4
+    real(8), intent(in) :: x8
+    real, intent(in) :: y
+    real :: d
+    d = dist(x4, y)
+    d = dist(x8, 1.d0)
+  end subroutine drive
+  function dist_r4(a, b) result(d)
+    real(4), intent(in) :: a, b
+    real(4) :: d
+    d = a - b
+  end function dist_r4
+  function dist_r8(a, b) result(d)
+    real(8), intent(in) :: a, b
+    real(8) :: d
+    d = a - b
+  end function dist_r8
+end module dist_mod
+"""
+
+
+def test_a_bare_kind_number_is_the_languages_own_width(tmp_path: Path) -> None:
+    """``real(4)`` is single precision by the language, not a parameter of
+    some module; read as an unresolved kind it made every default-real
+    actual of WW3's ``w3gsrumd`` a wildcard between a ``_r4`` and a
+    ``_r8`` specific."""
+    assert interface.dtype_of("REAL", "4", {}) == "float32"
+    assert interface.dtype_of("REAL", "8", {}) == "float64"
+    src = tmp_path / "dist_mod.f90"
+    src.write_text(KIND_NUMBER_SPECIFICS)
+    sem = semantics.for_subprogram(interface.extract(src, kind_assumptions=KINDS), "drive")
+    references = [
+        n
+        # fparser spells an unknown call three ways depending on its
+        # arguments; the emitter meets all of them and so does dispatch.
+        for n in walk(parse(src), (f03.Part_Ref, f03.Function_Reference, f03.Structure_Constructor))
+        if str(n.children[0]).lower() == "dist"
+    ]
+    assert [sem.dispatch("dist", list(n.children[1].children)) for n in references] == [
+        "dist_r4",
+        "dist_r8",
+    ]
+
+
+# --- call binding across same-named entities ---------------------------------
+
+
+OWN_ROUTINE = """\
+module tendency_mod
+  use ciso_mod, only: ciso_compute
+  implicit none
+  type share_t
+    real(8) :: set_terms
+  end type share_t
+contains
+  subroutine drive(poc, pop, share)
+    real(8), intent(inout) :: poc(:), pop(:)
+    type(share_t), intent(inout) :: share
+    call set_terms(poc, pop, share%set_terms)
+    call ciso_compute(poc)
+  end subroutine drive
+  subroutine set_terms(poc, pop, total)
+    real(8), intent(inout) :: poc(:), pop(:)
+    real(8), intent(out) :: total
+    total = sum(poc) + sum(pop)
+  end subroutine set_terms
+end module tendency_mod
+"""
+
+SIBLING_ROUTINE = """\
+module ciso_mod
+  implicit none
+contains
+  subroutine ciso_compute(poc)
+    real(8), intent(inout) :: poc(:)
+    call set_terms(poc)
+  end subroutine ciso_compute
+  subroutine set_terms(poc_ciso)
+    real(8), intent(inout) :: poc_ciso(:)
+    poc_ciso = 0.d0
+  end subroutine set_terms
+end module ciso_mod
+"""
+
+
+def test_the_modules_own_procedure_outranks_a_same_named_siblings(tmp_path: Path) -> None:
+    """MARBL's interior-tendency module and its carbon-isotope sibling each
+    define ``set_surface_particulate_terms`` -- ten formals against two --
+    and the sibling is a companion. Merging the companions' procedures
+    over the module's own bound the sibling's, and the whole body was
+    refused with "more actuals (10) than formals (2)". The module's own
+    procedure is what a call in it means; the sibling's is what a call in
+    the sibling means; and the refusal, when there is one, names both."""
+    src = tmp_path / "tendency_mod.f90"
+    src.write_text(OWN_ROUTINE)
+    sibling = tmp_path / "ciso_mod.f90"
+    sibling.write_text(SIBLING_ROUTINE)
+    companion = interface.extract(sibling, kind_assumptions=KINDS)
+    sem = semantics.for_subprogram(
+        interface.extract(src, kind_assumptions=KINDS), "drive", companions=(companion,)
+    )
+    assert [a["name"] for a in sem.procedures["set_terms"]["args"]] == ["poc", "pop", "total"]
+    assert sem.procedure_origins["set_terms"] == ["tendency_mod", "ciso_mod"]
+    assert sem.also_defined_in("set_terms") == ["ciso_mod"]
+    # The same-named component of ``share_t`` is not a candidate at all.
+    assert sem.component("share", "set_terms")["dtype"] == "float64"
+    # From the sibling's side, its own two-formal routine is the one bound.
+    sibling_sem = semantics.for_subprogram(
+        companion,
+        "ciso_compute",
+        companions=(interface.extract(src, kind_assumptions=KINDS),),
+    )
+    assert [a["name"] for a in sibling_sem.procedures["set_terms"]["args"]] == ["poc_ciso"]

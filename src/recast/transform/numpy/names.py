@@ -22,7 +22,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from recast.fortran.frontend import INTRINSIC_MODULES
-from recast.fortran.interface import emit_name
 from recast.fortran.semantics import Semantics
 from recast.transform.numpy.vocabulary import (
     WHITELIST_INT,
@@ -31,7 +30,7 @@ from recast.transform.numpy.vocabulary import (
 )
 from recast.transform.rules import NoRule
 
-__all__ = ["Names", "bind_use_statements", "for_subprogram", "kept_between_calls", "saved_global"]
+__all__ = ["Names", "bind_use_statements", "for_subprogram"]
 
 
 @dataclass
@@ -49,6 +48,13 @@ class Names:
     """The declared base type of a use-imported constant -- ``real``, ``int``,
     ``complex``, ``str`` -- from the resolution that hoisted it. What says
     an INTEGER assigned the tree's REAL ``zero`` converts (#78)."""
+
+    use_parameter_refusals: dict[str, str] = field(default_factory=dict)
+    """Use-imported constant -> why the fold could not spell it: a kind past
+    double precision, an initializer the compiler folded at a width this
+    target has no arithmetic for. A read of one is refused, with the reason,
+    where it happens; the table binds the name ``None`` so nothing else
+    changes."""
 
     companion_globals: dict[str, str] = field(default_factory=dict)
     """Global reached through a sibling translated module's alias."""
@@ -82,11 +88,6 @@ class Names:
     either shadows every other meaning of its spelling for the construct's
     duration."""
 
-    saved: dict[str, str] = field(default_factory=dict)
-    """A local kept from one call to the next -> the module global that keeps
-    it (``saved_global``). A SAVEd local the body changes is not a Python
-    local at all, which forgets it on return; see ``Subprograms``."""
-
     def symbol(self, name: str) -> str:
         """The emitted name for a Fortran symbol.
 
@@ -98,14 +99,20 @@ class Names:
         lowered = name.lower()
         if lowered in self.associations:
             return self.associations[lowered]
-        if lowered in self.saved:
-            return self.saved[lowered]
         subprogram = self.semantics.subprogram
         if any(p["name"] == lowered for p in subprogram["local_parameters"]):
             return pysafe(lowered)
         if any(a["name"] == lowered for a in subprogram["args"]):
             return pysafe(lowered)
         if any(loc["name"] == lowered for loc in subprogram.get("locals") or ()):
+            return pysafe(lowered)
+        # A function's result variable is its own: MFC's ``function
+        # f_isentrope_exponent(gamma) result(n)`` assigns its result, not the
+        # ``n`` it USEs from m_global_parameters.
+        if (
+            subprogram.get("kind") == "function"
+            and lowered == str(subprogram.get("result") or "").lower()
+        ):
             return pysafe(lowered)
         # A host variable arrives as a trailing parameter under its own name
         # (``signature``), and it shadows the module's: cpoly's array ``pi``,
@@ -117,6 +124,11 @@ class Names:
         # Host module declarations shadow USE-imported names.
         if lowered in self.state_names:
             return pysafe(lowered)
+        if lowered in self.use_parameter_refusals:
+            raise NoRule(
+                f"use-imported constant {lowered} is deferred: "
+                f"{self.use_parameter_refusals[lowered]}"
+            )
         if lowered in self.use_parameters:
             return self.use_parameters[lowered]
         if lowered in self.companion_globals:
@@ -158,7 +170,6 @@ class Names:
         table = {emitted: source for source, emitted in self.module_parameters.items()}
         table.update({emitted: source for source, emitted in self.use_parameters.items()})
         table.update({emitted: source for source, emitted in self.local_constants.items()})
-        table.update({emitted: source for source, emitted in self.saved.items()})
         return table
 
 
@@ -170,6 +181,7 @@ def for_subprogram(
     companion_globals: dict[str, str] | None = None,
     use_bindings: dict[str, str] | None = None,
     use_parameter_types: dict[str, str] | None = None,
+    use_parameter_refusals: dict[str, str] | None = None,
 ) -> Names:
     """Build ``Names`` from the frontend's two records plus the operator's tables.
 
@@ -188,6 +200,7 @@ def for_subprogram(
         },
         use_parameters=dict(use_parameters or {}),
         use_parameter_types=dict(use_parameter_types or {}),
+        use_parameter_refusals=dict(use_parameter_refusals or {}),
         companion_globals=dict(companion_globals or {}),
         state_names=frozenset(s["name"] for s in semantics.module["module_state"]),
         use_bindings=dict(use_bindings or {}),
@@ -197,33 +210,7 @@ def for_subprogram(
             for p in record.get("local_parameters", ())
             if p["subprogram"] == name
         },
-        saved={
-            local["name"]: saved_global(semantics.subprogram, local["name"])
-            for local in semantics.subprogram.get("locals") or ()
-            if kept_between_calls(local)
-        },
     )
-
-
-def kept_between_calls(local: dict[str, Any]) -> bool:
-    """Whether a local has to outlive the call: SAVEd, and changed by the body.
-
-    A SAVE the body never changes holds its initial value on every call,
-    which re-initializing it at every entry reproduces exactly; only a local
-    the body can change needs the value it was left with (FNP-D0014).
-    """
-    return bool(local.get("save") and local.get("written"))
-
-
-def saved_global(subprogram: dict[str, Any], local: str | None = None) -> str:
-    """The module global that keeps a SAVEd local of ``subprogram``, or --
-    with no local -- the marker that says the subprogram has run before.
-
-    A leading underscore no Fortran name can have, so it cannot collide
-    with module state or with another subprogram's local.
-    """
-    stem = f"_saved_{emit_name(subprogram)}"
-    return stem if local is None else f"{stem}__{local}"
 
 
 INTRINSIC_MODULE_NAMES: dict[str, tuple[str, ...]] = {

@@ -77,6 +77,23 @@ SUBMODULE_DEFINITION = re.compile(
 ``parent`` (#29)."""
 """``module X``, but not ``module procedure X``."""
 
+PROGRAM_DEFINITION = re.compile(r"^\s*program\s+\w+", re.IGNORECASE | re.MULTILINE)
+"""A main program statement: the third kind of program unit a file names."""
+
+EXTERNAL_DEFINITION = re.compile(
+    r"^[ \t]*(?:[a-z][\w\s(),*=:]*?\s)?(?:subroutine|function)\s+([a-z_]\w*)",
+    re.IGNORECASE | re.MULTILINE,
+)
+"""A subprogram statement of a file of bare externals, its prefix allowed
+(``recursive subroutine``, ``real(kind=8) function``). Loose on purpose,
+like the oracle's text scan: it names candidates, and the file's own
+record decides whether the name is a top-level procedure of it."""
+
+INTERFACE_BLOCK = re.compile(
+    r"^[ \t]*interface\b.*?^[ \t]*end[ \t]*interface\b", re.IGNORECASE | re.MULTILINE | re.DOTALL
+)
+"""An interface block declares; a name inside one is not defined here."""
+
 USE_STATEMENT = re.compile(
     r"USE\b\s*(?:,\s*\w+\s*)?(?:::)?\s*(?P<module>\w+)"
     r"(?:\s*,\s*ONLY\s*:\s*(?P<only>.*))?$",
@@ -256,6 +273,52 @@ def _derived_out_as_inout(records: list[dict[str, Any]]) -> list[str]:
 
 
 _DISCOVERED: dict[tuple[Any, ...], list[Unit]] = {}
+
+
+def _has_unknown_dummies(record: dict[str, Any]) -> bool:
+    """Whether a dummy of ``record`` is still of no intent -- the ones a
+    sibling's procedure can settle (``companion_intents``)."""
+    return any(
+        argument.get("intent") == "UNKNOWN"
+        for sub in record.get("subprograms") or ()
+        for argument in sub.get("args") or ()
+    )
+
+
+def companion_intents(companions: list[dict[str, Any]]) -> dict[str, list[tuple[str, str]]]:
+    """Use-associated procedure -> its dummies as ``(name, intent)`` pairs,
+    under the local spelling a use-rename gives, from each companion's
+    record.
+
+    What ``interface.extract``'s ``external_intents`` reads: a dummy handed
+    to one of these procedures' OUT/INOUT dummies is written there. A public
+    procedure only, and only the names a ``use, only:`` lets in. One local
+    name two companions give different intents keeps an intent only where
+    they agree, UNKNOWN elsewhere -- under-reporting a write is the one
+    direction this table must not err in.
+    """
+    from recast.fortran.interface import _callee_intents
+
+    records: list[dict[str, Any]] = []
+    for companion in companions:
+        record = companion["record"]
+        renames = companion.get("renames") or {}
+        only = companion.get("only")
+        renamed = set(renames.values())
+        for sub in record.get("subprograms") or ():
+            if sub.get("host") or not sub.get("public", True):
+                continue
+            remote = str(sub["name"]).lower()
+            spellings = [local for local, target in renames.items() if target == remote]
+            if remote not in renamed:
+                spellings.append(remote)
+            for local in spellings:
+                if only is not None and local not in only:
+                    continue
+                records.append({"name": local, "args": sub.get("args") or []})
+    return _callee_intents(records)
+
+
 _FACTS: dict[tuple[Any, ...], Facts] = {}
 
 
@@ -283,14 +346,22 @@ class FortranFrontend(Frontend):
         stood_in_modules: Iterable[str] = (),
         stub_procedure_names: Mapping[str, Iterable[str]] | None = None,
         exclude: Iterable[str] = (),
+        module_files: Mapping[str, str] | None = None,
         buffer_out_arrays: str = "unsizable",
         constant_modules: Iterable[str] = (),
         derived_intent_out_as_inout: bool = False,
         flatten: bool | dict[str, Any] = False,
+        default_real: str | None = None,
     ) -> None:
         """
         ``kind_assumptions`` maps kind parameters this tree use-imports from
-        sources that are not in it (``{"r8": "float64"}``). ``extern_constants``
+        sources that are not in it (``{"r8": "float64"}``). ``default_real``
+        is the kind a bare ``real`` -- and an unsuffixed literal, and
+        ``real(x)`` without a kind -- has in the build being translated:
+        ``float32`` (the language's default) or ``float64`` (a tree built
+        with ``-fdefault-real-8``). It is the ``""`` entry of the kind table
+        and is recorded there, so the constants fold, the translation and
+        the oracle's reference build read one setting. ``extern_constants``
         names constants a sibling translation already defines, so that an
         expression over them classifies as resolvable rather than as a refusal.
         ``intent_overrides`` is ``{subprogram: {arg: "IN"|"OUT"|"INOUT"}}`` for
@@ -311,6 +382,12 @@ class FortranFrontend(Frontend):
         carrying the assumption cannot be checked by anyone reading them later.
         """
         self.kind_assumptions = dict(kind_assumptions or {})
+        if default_real is not None:
+            if default_real not in ("float32", "float64"):
+                raise ConfigError(
+                    f"default_real must be 'float32' or 'float64', not {default_real!r}"
+                )
+            self.kind_assumptions[""] = default_real
         self.extern_constants = frozenset(extern_constants)
         self.intent_overrides = dict(intent_overrides or {})
         self.externals = dict(externals or {})
@@ -331,6 +408,16 @@ class FortranFrontend(Frontend):
             for module, names in (stub_procedure_names or {}).items()
         }
         self.exclude = tuple(Path(d) for d in exclude)
+        self.module_files = {
+            str(module).lower(): Path(path) for module, path in (module_files or {}).items()
+        }
+        """``{module: file}`` (the file relative to the root): which of two
+        files that both define a module is the tree's -- the one the build
+        compiles (CISM stages ``parallel_mpi.f90`` and ``parallel_slap.f90``,
+        each ``module cism_parallel``). Every other file's definition of that
+        module is not a unit and not what a ``use`` of it resolves to.
+        Unnamed, two definitions of one module are a refusal where a tree
+        target has to pick one (``recast.transform.numpy.tree``)."""
         self.buffer_out_arrays = buffer_out_arrays
         """``"unsizable"`` (the default) or ``"all"``: which intent(out) arrays
         are the caller's buffer -- see ``interface._mark_buffer_out_arrays``."""
@@ -355,10 +442,17 @@ class FortranFrontend(Frontend):
         ``FlatConventions`` fields the tree spells differently."""
         self._module_indexes: dict[Path, dict[str, Path]] = {}
         self._submodule_parents: dict[Path, dict[str, str]] = {}
+        # Per tree: the synthetic module of every file of bare externals
+        # (``bare_module_name``) -> its file; procedure name -> that module;
+        # and the synthetic names a real module of the tree already takes.
+        self._bare_files: dict[Path, dict[str, Path]] = {}
+        self._external_indexes: dict[Path, dict[str, str]] = {}
+        self._bare_conflicts: dict[Path, dict[str, Path]] = {}
         self._analyzed: dict[
             tuple[str, str, str | None, tuple[tuple[str, str], ...], tuple[str, ...]],
             dict[str, Any],
         ] = {}
+        self._settled_records: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     # --- discovery -----------------------------------------------------------
 
@@ -383,6 +477,7 @@ class FortranFrontend(Frontend):
                 m: sorted(n) for m, n in sorted(self.stub_procedure_names.items())
             },
             "exclude": [str(d) for d in self.exclude],
+            "module_files": {m: str(f) for m, f in sorted(self.module_files.items())},
             "buffer_out_arrays": self.buffer_out_arrays,
             "constant_modules": sorted(self.constant_modules),
             "derived_intent_out_as_inout": bool(self.derived_intent_out_as_inout),
@@ -414,9 +509,9 @@ class FortranFrontend(Frontend):
                 continue
             if any(relative.is_relative_to(directory) for directory in self.exclude):
                 continue
-            yield from self._units_in(path, relative)
+            yield from self._units_in(path, relative, root)
 
-    def _units_in(self, path: Path, rel: Path) -> Iterator[Unit]:
+    def _units_in(self, path: Path, rel: Path, root: Path) -> Iterator[Unit]:
         from recast.fortran._parse import STD, digest, f03, walk
         from recast.fortran._parse import parse as parse_file
         from recast.fortran.interface import node_span, scopes_in
@@ -438,26 +533,65 @@ class FortranFrontend(Frontend):
 
         # Every program unit the file defines -- a file holding two modules,
         # or a module and the program that uses it, is two Units, each
-        # analyzed under its own name. A submodule is a module scope.
+        # analyzed under its own name. A submodule is a module scope. A file
+        # of bare external subprograms is a module scope too, under the
+        # synthetic name the frontend gives it (``bare_module_name``): the
+        # recipe translates modules, and the file's procedures are the
+        # public procedures of that module -- unless a real module of the
+        # tree already has the name, in which case the file stays a ``file``
+        # the analysis refuses by name, rather than two units of one uid.
+        externals = self._external_index(root)
         for mod_name, scope_kind, scope in scopes_in(ast, path):
-            kind = "module" if scope_kind in ("module", "submodule") else scope_kind
+            chosen = self.module_files.get(mod_name)
+            if chosen is not None and chosen != rel:
+                # the configured file's definition is the tree's
+                continue
+            attrs: dict[str, Any] = {"digest": sha, "std": STD}
+            if scope_kind == "file":
+                taken = self._bare_conflicts.get(root.resolve(), {}).get(mod_name)
+                if taken is not None:
+                    yield Unit(
+                        uid=f"{UID_PREFIX}:{rel.stem.lower()}",
+                        kind="file",
+                        sources=(rel,),
+                        attrs={
+                            **attrs,
+                            "refused": f"a file of bare subprograms would be read as module "
+                            f"{mod_name!r}, which {taken.relative_to(root.resolve())} defines",
+                        },
+                    )
+                    return
+                attrs["bare_file"] = True
+            kind = "module" if scope_kind in ("module", "submodule", "file") else scope_kind
             module_uid = f"{UID_PREFIX}:{mod_name}"
             # What this scope ``use``s, as uids: the run walks a unit after
             # the siblings it imports, so a translation that imports a
             # sibling's (``import bspline_kinds_module_numpy``) finds it.
+            # A call into a file of bare externals is a dependency of the
+            # same kind, on that file's synthetic module.
+            defined = {name.rsplit("/", 1)[-1] for name, _sub in _subprograms_of(scope)}
+            called = {
+                externals[name]
+                for _name, sub in _subprograms_of(scope)
+                for name in _external_calls(sub, defined)
+                if name in externals
+            }
             uses = sorted(
-                {
-                    f"{UID_PREFIX}:{str(u.children[2]).lower()}"
-                    for u in walk(scope, f03.Use_Stmt)
-                    if u.children[2] is not None
-                }
+                (
+                    {
+                        f"{UID_PREFIX}:{str(u.children[2]).lower()}"
+                        for u in walk(scope, f03.Use_Stmt)
+                        if u.children[2] is not None
+                    }
+                    | {f"{UID_PREFIX}:{name}" for name in called}
+                )
                 - {module_uid}
             )
             yield Unit(
                 uid=module_uid,
                 kind=kind,
                 sources=(rel,),
-                attrs={"digest": sha, "std": STD, "uses": uses},
+                attrs={**attrs, "uses": uses},
             )
 
             for sub_name, sub in _subprograms_of(scope):
@@ -512,15 +646,18 @@ class FortranFrontend(Frontend):
             raise UnparsableSource(
                 f"{unit.uid}: {path} did not parse -- {unit.attrs['parse_error']}"
             )
+        if "refused" in unit.attrs:
+            raise ConfigError(f"{unit.uid}: {unit.attrs['refused']}")
 
         # Kinds the tree states before kinds the operator assumes: a sibling
         # file that defines ``wp`` is evidence, and the operator's table is
         # for what no file in the tree says. The operator still wins where
         # both speak, because an override nothing can outvote is not one.
         # Which program unit of the file this is: its uid names it. A file
-        # of bare subprograms borrows its stem and has one scope, the file.
+        # of bare subprograms has one scope, the file, under the synthetic
+        # module name its uid carries.
         own = (unit.parent or unit.uid).split(":", 1)[1]
-        scope_name = None if unit.kind == "file" else own
+        scope_name = own
         tree_kinds = self._tree_kinds(path, Path(root), own)
         record = interface_mod.extract(
             path,
@@ -563,6 +700,41 @@ class FortranFrontend(Frontend):
         # a use-rename is looked up under the local spelling the call uses.
         # The operator's table wins where both name a procedure.
         companions, unresolved = self._companions(record, path, Path(root))
+        # A call into a file of bare externals the tree holds is a call into
+        # a sibling too, reached through that file's synthetic module: the
+        # record gets a ``USE`` for it, and the walk runs once more so the
+        # bare sibling is a companion like any module it names (its calls
+        # bind, its reference compiles it in). Decided after the modules
+        # are resolved, because a use-associated name wins over an implicit
+        # external of the same name.
+        synthetic = self._bare_use_statements(record, Path(root))
+        if synthetic:
+            record = {**record, "use_statements": [*record["use_statements"], *synthetic]}
+            companions, unresolved = self._companions(record, path, Path(root))
+        # A dummy handed to a sibling's writer is written: the intents are
+        # settled once more against the companions' procedures, as they are
+        # extracted, before their own settlement -- the table a companion
+        # view of this module is settled against too (``_settled``), so the
+        # two agree on what every procedure here returns.
+        external_intents = (
+            companion_intents(self._companions(record, path, Path(root), settle=False)[0])
+            if _has_unknown_dummies(record)
+            else {}
+        )
+        if external_intents:
+            settled = interface_mod.extract(
+                path,
+                kind_assumptions={
+                    **{name: found["dtype"] for name, found in tree_kinds.items()},
+                    **self.kind_assumptions,
+                },
+                intent_overrides=self.intent_overrides,
+                buffer_out_arrays=self.buffer_out_arrays,
+                scope=scope_name,
+                external_intents=external_intents,
+            )
+            record = {**settled, "use_statements": record["use_statements"]}
+            subprograms = [s for s in record["subprograms"] if subprogram_key(s) in wanted]
         dependencies = self._companion_dependencies(companions, own.lower(), Path(root))
         # A submodule declares no interface of its own: the generic that
         # renames its module procedures behind a public name lives in the
@@ -608,19 +780,55 @@ class FortranFrontend(Frontend):
                     submodules[name] = exported
         if submodules:
             record = {**record, "submodules": submodules}
+        # An allocatable this module declares and another module of the tree
+        # allocates (MFC's m_riemann_solvers over m_riemann_state's
+        # flux_src_rsx_vf) has that ALLOCATE's lower bounds -- in the module
+        # that declares it and in every module that reads it by use (MFC's
+        # m_riemann_solver_hllc), whose translation takes a use-associated
+        # array's bounds from the companion's record.
+        visible = {
+            str(e["name"]).lower()
+            for rec in (record, *(c["record"] for c in companions))
+            for e in (*(rec.get("module_state") or ()), *(rec.get("module_parameters") or ()))
+        }
+        if record.get("is_module") and not record.get("submodule_of"):
+            record = interface_mod.user_allocate_bounds(record, path, Path(root), visible)
+        companions = [
+            {
+                **c,
+                "record": interface_mod.user_allocate_bounds(
+                    c["record"], Path(root).resolve() / c["source"], Path(root), visible
+                ),
+            }
+            if c["record"].get("is_module") and not c["record"].get("submodule_of")
+            else c
+            for c in companions
+        ]
         corrected = (
             _derived_out_as_inout([record, *(c["record"] for c in companions)])
             if self.derived_intent_out_as_inout
             else []
         )
         externals = dict(self.externals)
+        declared: dict[str, dict[str, Any]] = {}
         for companion in companions:
             table = companion_externals(companion["record"])
             for local, remote in companion["renames"].items():
                 if remote in table:
                     table[local] = table[remote]
+            # An INTERFACE block in one companion (fftpack's, over a file of
+            # bare externals) gives way to the definition in another: that is
+            # what the translation calls, whatever intents the block states.
+            defined = {s["name"] for s in companion["record"]["subprograms"]}
+            only_declared = {
+                d.get("name") for d in (companion["record"].get("interfaces") or {}).values()
+            } - defined
             for name, entry in table.items():
-                externals.setdefault(name, entry)
+                if companion["renames"].get(name, name) in only_declared:
+                    declared.setdefault(name, entry)
+                else:
+                    externals.setdefault(name, entry)
+        externals = {**declared, **externals}
         # A procedure use-imported from a stubbed module is a call the
         # translation answers with a stub -- ``pass`` for CLUBB's stats_update
         # -- so on this side too its actuals are neither read nor written.
@@ -630,11 +838,27 @@ class FortranFrontend(Frontend):
         # the tree does not carry is taken at its import list.
         assumed_stubs: dict[str, list[str]] = {}
         framework_inputs: list[dict[str, str]] = []
-        stub_procedures = self._stub_procedures(record, Path(root), assumed_stubs, framework_inputs)
+        stub_noops: set[str] = set()
+        stub_loggers: dict[str, list[str]] = {}
+        stub_procedures = self._stub_procedures(
+            record, Path(root), assumed_stubs, framework_inputs, stub_noops, stub_loggers
+        )
         for name in stub_procedures:
             stubbed = {"kind": "subroutine", "out_positions": [], "buffer_positions": []}
             externals.setdefault(name, {**stubbed, "stub": True})
         record = {**record, "stub_procedures": sorted(stub_procedures)}
+        if stub_noops:
+            # Subroutines of a stub module that read their arguments and
+            # write nothing back: the translation answers a call with a
+            # no-op rather than a raise (a log line, a timer, a diagnostic
+            # print), and names them here so the candidate says which.
+            record["stub_noop_procedures"] = sorted(stub_noops)
+        if stub_loggers:
+            # Those of them that write a record to a unit (a log line): the
+            # hosted translation (``log_writes``) calls them through the
+            # stand-in, where the bridge runs the compiled subroutine,
+            # ``{local: [module, name]}``.
+            record["stub_log_procedures"] = dict(sorted(stub_loggers.items()))
         if framework_inputs:
             # An argument-less function of a stub module is a value the run
             # held (ELM's ``get_step_size()`` off the ESMF clock), not a call
@@ -649,14 +873,25 @@ class FortranFrontend(Frontend):
                 module: sorted(names) for module, names in sorted(assumed_stubs.items())
             }
 
+        imported_dtypes = self._use_imported_dtypes(record, root)
+        if imported_dtypes:
+            record = {**record, "use_imported_dtypes": imported_dtypes}
+
         callgraph: dict[str, list[str]] = {}
         effects: dict[str, Any] = {}
+        bare_externals = self._external_index(Path(root))
         for sub in subprograms:
             sub_name = subprogram_key(sub)
             sub_uid = f"{module_uid}/{sub_name}"
-            callgraph[sub_uid] = [f"{module_uid}/{c}" for c in sub["calls"]] + _external_calls(
-                nodes[sub_name], plain_names
-            )
+            # A call into a bare sibling names that sibling's unit; every
+            # other unresolved name is left as it is, a dependency nobody
+            # here accounted for.
+            callgraph[sub_uid] = [f"{module_uid}/{c}" for c in sub["calls"]] + [
+                f"{UID_PREFIX}:{bare_externals[c]}/{c}"
+                if c in bare_externals and bare_externals[c] != own.lower()
+                else c
+                for c in _external_calls(nodes[sub_name], plain_names)
+            ]
             scope = scope_for(
                 record,
                 sub_name,
@@ -760,6 +995,14 @@ class FortranFrontend(Frontend):
             plans = plans_for(facts, root, conventions)
             if plans:
                 facts.extra["flat_plans"] = [p.to_dict() for p in plans]
+            # The components whose lower bounds only the run knows, from the
+            # same tree-wide ALLOCATE table the planner reads: the
+            # translation subscripts them by the object's own bounds.
+            from recast.fortran.flatten import run_bound_components
+
+            bounded = run_bound_components(Path(root))
+            if bounded:
+                facts.interface["run_bound_components"] = bounded
 
     def _use_imported_parameters(self, record: dict[str, Any], root: str | Path) -> set[str]:
         """Parameters this unit use-imports, with an ONLY list, from the
@@ -782,6 +1025,27 @@ class FortranFrontend(Frontend):
         if not files:
             return set()
         return set(wanted) & parameter_names(files, self.kind_assumptions)
+
+    def _use_imported_dtypes(self, record: dict[str, Any], root: str | Path) -> dict[str, str]:
+        """Name -> dtype for the parameters ``_use_imported_parameters``
+        names, as the constants modules declare them. What generic dispatch
+        types a use-imported actual by: ``cvmix_put(vars, 'Mdiff',
+        cvmix_zero, n)`` over a REAL and an INTEGER specific is decided by
+        ``cvmix_zero``'s declaration, which lives in a file this unit does
+        not contain. Recorded on the unit so the translation and the
+        read/write analysis dispatch from one table."""
+        from recast.fortran.tree import module_sources, parameter_dtypes, use_imports
+
+        if not self.constant_modules:
+            return {}
+        wanted = use_imports(record, self.constant_modules, frozenset(self.kind_assumptions))
+        if not wanted:
+            return {}
+        files = module_sources(Path(root).resolve(), self.constant_modules)
+        if not files:
+            return {}
+        declared = parameter_dtypes(files, self.kind_assumptions)
+        return {name: declared[name] for name in wanted if name in declared}
 
     def _tree_kinds(
         self, path: Path, root: Path, own: str | None = None
@@ -854,18 +1118,35 @@ class FortranFrontend(Frontend):
         root: Path,
         assumed: dict[str, list[str]] | None = None,
         framework_inputs: list[dict[str, str]] | None = None,
+        noops: set[str] | None = None,
+        loggers: dict[str, list[str]] | None = None,
     ) -> set[str]:
         """The local names this unit imports from stubbed modules that are
         procedures of theirs -- calls the translation stubs. A stub module the
         tree does not carry contributes every name it is imported for unless
         ``stub_procedure_names`` says otherwise, and ``assumed`` (when given)
-        collects those names per module.
+        collects those names per module. A bare ``use`` of a stub module lets
+        every procedure of it in: the module's own record says which names
+        those are when the tree carries it, ``stub_procedure_names`` when it
+        does not (CISM's ``use glimmer_log`` reaches ``write_log`` in thirty
+        files, and none of them names it on an ``only`` list).
 
         ``framework_inputs`` (when given) collects, per import, the
         procedures that are *functions with no dummy arguments* of a stub
         module the tree carries -- ``{module, name, local, dtype}``, the
         result's dtype -- because such a function is a value the run held
-        rather than an action a stub can stand in for (#96)."""
+        rather than an action a stub can stand in for (#96).
+
+        ``noops`` (when given) collects the imported names that are
+        *subroutines whose every dummy is intent(in)* by the stub module's
+        own record: a call to one reads its arguments and writes nothing
+        the caller can see, so a stand-in that does nothing is the call's
+        honest translation. A subroutine that writes an argument, or one
+        whose interface the tree does not carry, is not one of these.
+
+        ``loggers`` (when given) maps those of them whose body writes a
+        record to a unit (``output_writes``: CISM's ``write_log``) to
+        ``[module, name]``: the benchmark's log, which a hosted run keeps."""
         from recast.fortran import interface as interface_mod
 
         index = self._module_index(root.resolve())
@@ -884,11 +1165,25 @@ class FortranFrontend(Frontend):
             source = index.get(module)
             procedures = None
             argless: dict[str, str] = {}
+            reads_only: set[str] = set()
+            writers: set[str] = set()
             if source is not None:
                 record_of = self._readable(source, interface_mod.extract, module)
                 if record_of is not None:
                     procedures = {str(sub["name"]).lower() for sub in record_of["subprograms"]}
                     procedures |= {g.lower() for g in record_of.get("generics") or {}}
+                    reads_only = {
+                        str(sub["name"]).lower()
+                        for sub in record_of["subprograms"]
+                        if sub.get("kind") == "subroutine"
+                        and sub.get("public", True)
+                        and all(a.get("intent") == "IN" for a in sub.get("args") or ())
+                    }
+                    writers = {
+                        str(sub["name"]).lower()
+                        for sub in record_of["subprograms"]
+                        if sub.get("output_writes")
+                    }
                     # A result the flat signature can carry, only: a function
                     # returning a derived type (ESMF's clock time) stays a
                     # stub call the stand-in refuses by name at run time.
@@ -903,7 +1198,16 @@ class FortranFrontend(Frontend):
                 # The tree does not carry the module; the operator says
                 # which of its names are procedures (CLUBB's ``netcdf``).
                 procedures = self.stub_procedure_names[module]
+            if match.group("only") is None and procedures is not None:
+                # A bare ``use``: every procedure of the module is visible
+                # under its own name. (A bare use of a module nothing
+                # describes contributes nothing: there is no name to take.)
+                imported = {name: name for name in sorted(procedures)}
             for local, remote in imported.items():
+                if noops is not None and remote in reads_only:
+                    noops.add(local)
+                    if loggers is not None and remote in writers:
+                        loggers[local] = [module, remote]
                 if procedures is None:
                     # Nothing says whether the name is a procedure or a
                     # constant. It is treated as a procedure -- the stub
@@ -928,7 +1232,7 @@ class FortranFrontend(Frontend):
         return names
 
     def _companions(
-        self, record: dict[str, Any], path: Path, root: Path
+        self, record: dict[str, Any], path: Path, root: Path, settle: bool = True
     ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         """Modules this one ``use``s that another file in the tree defines.
 
@@ -958,6 +1262,8 @@ class FortranFrontend(Frontend):
         # does not carry anything further, so the walk stops at those.
         pending = list(record.get("use_statements", ()))
         seen_statements: set[str] = set()
+        stubs_read: set[str] = set()
+        re_exported: list[str] = []
         while pending:
             statement = pending.pop(0)
             if statement in seen_statements:
@@ -995,13 +1301,25 @@ class FortranFrontend(Frontend):
                 if self._carries_on(match, seen["record"]):
                     pending.extend(seen["record"].get("use_statements", ()))
                 continue
-            if module in INTRINSIC_MODULES or module in self.stub_modules:
+            if module in INTRINSIC_MODULES:
+                continue
+            if module in self.stub_modules:
+                # A stub stands in for the module's procedures, not for what
+                # it re-exports: CISM's ``use glimmer_log`` makes visible the
+                # ``this_rank`` glimmer_log itself takes from cism_parallel.
+                # Its USE statements widen, after the walk, what a companion
+                # found on another path lets in (``re_exported``).
+                if module not in stubs_read:
+                    stubs_read.add(module)
+                    re_exported.extend(self._stub_uses(index.get(module), module, match))
                 continue
             source = index.get(module)
             if source is None:
                 continue
             try:
                 record_of = self._extracted(source, "interface", interface_mod.extract, module)
+                if settle:
+                    record_of = self._settled(record_of, source, resolved_root, module)
                 # The companion's constants are read under the kinds its own
                 # file resolves and the tree defines for it. Not its interface
                 # record: ``declared_names`` counts a kind map's names as the
@@ -1047,7 +1365,53 @@ class FortranFrontend(Frontend):
             }
             if self._carries_on(match, record_of):
                 pending.extend(record_of.get("use_statements", ()))
+        # What a stub re-exports from a companion the walk found: that
+        # companion's only-list widens (no new companion: a module reached
+        # only through a stub stays out of this unit's scope, as before).
+        while re_exported:
+            match = USE_STATEMENT.match(re_exported.pop(0).strip())
+            if not match:
+                continue
+            module = match.group("module").lower()
+            if module in self.stub_modules and module not in stubs_read:
+                stubs_read.add(module)
+                re_exported.extend(self._stub_uses(index.get(module), module, match))
+                continue
+            widened = found.get(module)
+            if widened is None or module == own:
+                continue
+            widened["renames"].update(
+                {
+                    local.strip().lower(): remote.strip().lower()
+                    for local, remote in (
+                        item.split("=>", 1)
+                        for item in (match.group("only") or "").split(",")
+                        if "=>" in item
+                    )
+                }
+            )
+            if widened["only"] is not None:
+                widened["only"] = (
+                    None
+                    if match.group("only") is None
+                    else sorted(set(widened["only"]) | set(self._only_names(match)))
+                )
         return list(found.values()), unresolved
+
+    def _stub_uses(self, source: Path | None, module: str, match: re.Match[str]) -> list[str]:
+        """A stub module's own USE statements, where the ``use`` of it that
+        ``match`` is carries on (``_carries_on``); none for a stub the tree
+        does not define or that does not parse -- its re-exports then stay
+        unknown, as before."""
+        from recast.fortran import interface as interface_mod
+
+        if source is None:
+            return []
+        try:
+            stub = self._extracted(source, "interface", interface_mod.extract, module)
+        except Exception:  # fparser raises several unrelated types
+            return []
+        return list(stub.get("use_statements", ())) if self._carries_on(match, stub) else []
 
     def _companion_dependencies(
         self, companions: list[dict[str, Any]], own: str, root: Path
@@ -1075,7 +1439,12 @@ class FortranFrontend(Frontend):
         found: dict[str, dict[str, Any]] = {}
         pending: list[str] = []
         for companion in companions:
-            pending.extend(companion.get("record", {}).get("use_statements", ()))
+            record_of = companion.get("record", {})
+            # A companion's calls into a file of bare externals: the build
+            # links that file too, or the extension loads with the symbol
+            # undefined (RRTMG's init over the k_g file's ``lw_kgb01``).
+            pending.extend(record_of.get("use_statements", ()))
+            pending.extend(self._bare_use_statements(record_of, resolved_root))
         while pending:
             statement = pending.pop(0)
             match = USE_STATEMENT.match(statement.strip())
@@ -1100,7 +1469,73 @@ class FortranFrontend(Frontend):
                 "record": record_of,
             }
             pending.extend(record_of.get("use_statements", ()))
+            pending.extend(self._bare_use_statements(record_of, resolved_root))
         return [found[name] for name in sorted(found)]
+
+    def _bare_use_statements(self, record: dict[str, Any], root: Path) -> list[str]:
+        """``USE <stem>_mod, ONLY: a, b`` for every call this record makes
+        into a file of bare externals the tree holds -- the statements the
+        source would carry if the file were the module the frontend reads
+        it as (``bare_module_name``).
+
+        The Fortran rule: an unresolved procedure reference is an external,
+        resolved by name at link time, and a file of the tree that defines
+        a top-level procedure of that name is what the link would find. A
+        name any module this record ``use``s declares is that module's --
+        use association wins over the implicit external -- and a name the
+        file defines itself, or that the target file holds only as an
+        internal procedure, is not reached this way.
+        """
+        from recast.fortran import interface as interface_mod
+
+        externals = self._external_index(root)
+        if not externals:
+            return []
+        own = str(record.get("module", "")).lower()
+        defined = {str(s["name"]).lower() for s in record.get("subprograms", ())}
+        wanted: dict[str, set[str]] = {}
+        for sub in record.get("subprograms", ()):
+            for called in sub.get("external_calls") or ():
+                name = str(called).lower()
+                target = externals.get(name)
+                if target is None or target == own or name in defined:
+                    continue
+                wanted.setdefault(target, set()).add(name)
+        if not wanted:
+            return []
+        index = self._module_index(root)
+        visible: set[str] = set()
+        for statement in record.get("use_statements", ()):
+            match = USE_STATEMENT.match(statement.strip())
+            if not match:
+                continue
+            module = match.group("module").lower()
+            source = index.get(module)
+            if source is None or module in self._bare_files.get(root.resolve(), {}):
+                continue
+            record_of = self._readable(source, interface_mod.extract, module)
+            if record_of is not None:
+                visible |= declared_names(record_of)
+        statements: list[str] = []
+        for target, names in sorted(wanted.items()):
+            source = index.get(target)
+            record_of = self._readable(source, interface_mod.extract, target) if source else None
+            if record_of is None:
+                continue
+            top_level = {
+                str(s["name"]).lower() for s in record_of["subprograms"] if not s.get("host")
+            }
+            reached = sorted((names - visible) & top_level)
+            if reached:
+                statements.append(f"USE {target}, ONLY: {', '.join(reached)}")
+        return statements
+
+    def _external_index(self, root: Path) -> dict[str, str]:
+        """``procedure name -> the synthetic module of the file of bare
+        externals that defines it``, for one tree (see ``_module_index``)."""
+        resolved = root.resolve()
+        self._module_index(resolved)
+        return self._external_indexes[resolved]
 
     @staticmethod
     def _only_names(match: re.Match[str]) -> set[str]:
@@ -1129,6 +1564,38 @@ class FortranFrontend(Frontend):
         if match.group("only") is None:
             return True
         return bool(only_names(match.group("only")) - declared_names(record))
+
+    def _settled(
+        self, record: dict[str, Any], source: Path, root: Path, module: str
+    ) -> dict[str, Any]:
+        """A companion's record with its intents settled against its own
+        companions, as its own analysis settles them (``_analyze``): a
+        caller of it here and its translation there agree on what it
+        returns. One level: its companions are read as extracted."""
+        from recast.fortran import interface as interface_mod
+
+        if not _has_unknown_dummies(record):
+            return record
+        companions, _ = self._companions(record, source, root, settle=False)
+        external_intents = companion_intents(companions)
+        if not external_intents:
+            return record
+        key = (
+            source.resolve(),
+            module,
+            json.dumps(external_intents, sort_keys=True),
+            tuple(sorted(self.kind_assumptions.items())),
+        )
+        settled = self._settled_records.get(key)
+        if settled is None:
+            settled = self._settled_records[key] = interface_mod.extract(
+                source,
+                kind_assumptions=dict(self.kind_assumptions),
+                buffer_out_arrays=self.buffer_out_arrays,
+                scope=module,
+                external_intents=external_intents,
+            )
+        return settled
 
     def _readable(
         self, source: Path, extract: Any, scope: str | None = None
@@ -1205,27 +1672,65 @@ class FortranFrontend(Frontend):
         continuations are removed first, which is the whole of the syntax that
         can hide one.
         """
+        from recast.fortran.interface import bare_module_name
+
         resolved = root.resolve()
         index = self._module_indexes.get(resolved)
         if index is not None:
             return index
         index = {}
         parents: dict[str, str] = {}
+        # A file that defines no module, submodule or program and holds a
+        # subprogram is a file of bare externals: indexed under its synthetic
+        # module name (``bare_module_name``) after every real module, so a
+        # real module of that name keeps it and the file is a conflict.
+        bare: dict[str, tuple[Path, list[str]]] = {}
         for candidate in sorted(resolved.rglob("*")):
             if candidate.suffix.lower() not in SUFFIXES or not candidate.is_file():
                 continue
             if SKIP_DIRS & set(candidate.relative_to(resolved).parts[:-1]):
                 continue
+            if any(
+                candidate.relative_to(resolved).is_relative_to(directory)
+                for directory in self.exclude
+            ):
+                continue
             text = candidate.read_text(errors="replace")
             text = re.sub(r"!.*", "", text)
             text = re.sub(r"&\s*\n\s*&?", " ", text)
-            for name in MODULE_DEFINITION.findall(text):
-                index.setdefault(name.lower(), candidate)
-            for parent, name in SUBMODULE_DEFINITION.findall(text):
+            modules = MODULE_DEFINITION.findall(text)
+            submodules = SUBMODULE_DEFINITION.findall(text)
+            relative = candidate.relative_to(resolved)
+            for name in modules:
+                chosen = self.module_files.get(name.lower())
+                if chosen is None or chosen == relative:
+                    index.setdefault(name.lower(), candidate)
+            for parent, name in submodules:
                 index.setdefault(name.lower(), candidate)
                 parents.setdefault(name.lower(), parent.lower())
+            if modules or submodules or PROGRAM_DEFINITION.search(text):
+                continue
+            procedures = [
+                name.lower() for name in EXTERNAL_DEFINITION.findall(INTERFACE_BLOCK.sub("", text))
+            ]
+            if procedures:
+                bare.setdefault(bare_module_name(candidate), (candidate, procedures))
+        bare_files: dict[str, Path] = {}
+        externals: dict[str, str] = {}
+        conflicts: dict[str, Path] = {}
+        for synthetic, (candidate, procedures) in sorted(bare.items()):
+            if synthetic in index:
+                conflicts[synthetic] = index[synthetic]
+                continue
+            index[synthetic] = candidate
+            bare_files[synthetic] = candidate
+            for name in procedures:
+                externals.setdefault(name, synthetic)
         self._module_indexes[resolved] = index
         self._submodule_parents[resolved] = parents
+        self._bare_files[resolved] = bare_files
+        self._external_indexes[resolved] = externals
+        self._bare_conflicts[resolved] = conflicts
         return index
 
     def _submodules_of(self, module: str, root: Path) -> list[str]:
@@ -1297,8 +1802,10 @@ class FortranFrontend(Frontend):
 def factory(**config: Any) -> FortranFrontend:
     return FortranFrontend(
         kind_assumptions=config.get("kind_assumptions"),
+        default_real=config.get("default_real"),
         stub_procedure_names=config.get("stub_procedure_names"),
         exclude=config.get("exclude") or (),
+        module_files=config.get("module_files"),
         extern_constants=config.get("extern_constants", ()),
         intent_overrides=config.get("intent_overrides"),
         externals=config.get("externals"),

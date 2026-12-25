@@ -29,6 +29,15 @@ def w_inout(a, k):
 
 def w_bad(a):
     raise ValueError("wrong shape")
+
+
+def w_read():
+    data = os.read(0, 8)  # a READ(*): libgfortran reads fd 0 directly
+    if not data:
+        sys.stderr.write("Fortran runtime error: End of file\\n")
+        sys.stderr.flush()
+        os._exit(2)
+    return len(data)
 """
 
 
@@ -83,5 +92,22 @@ def test_what_the_reference_prints_never_reaches_the_reply(stage: Path) -> None:
         for _ in range(3):
             assert module.w_probe(1.0) == 2.0
         assert "a line the reference prints" in module._tail()
+    finally:
+        module.close()
+
+
+def test_a_reference_that_reads_standard_input_ends_rather_than_hangs(stage: Path) -> None:
+    """Duo's ``readinput`` reads its input with ``read(*, ...)``. In the worker,
+    standard input was the request stream: the READ took the parent's bytes or
+    waited on them, and the survey hung in diatom_module's differential gate
+    (parent and worker both blocked on a pipe read). The worker keeps the
+    protocol on a descriptor of its own and gives the reference an empty
+    standard input, so the READ ends the call the way it ends the program."""
+    module = IsolatedModule(stage, "fake_ref")
+    try:
+        with pytest.raises(ReferenceAborted) as caught:
+            module.w_read()
+        assert "End of file" in str(caught.value), str(caught.value)
+        assert module.w_probe(3.0) == 6.0
     finally:
         module.close()
