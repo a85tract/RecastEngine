@@ -68,6 +68,24 @@ mean: [`docs/cli.md`](docs/cli.md).
 | Vulnerabilities | [`SECURITY.md`](SECURITY.md) — private advisory, never a public issue |
 | Collaboration, licensing | **Yueqi Chen** — <yueqi.chen@colorado.edu> |
 
+## Citation
+
+If you publish results obtained with RecastEngine, please acknowledge the
+Abstract Lab at the University of Colorado Boulder and cite
+[ForTress](https://arxiv.org/abs/2610.22528):
+
+```bibtex
+@misc{dai2026fortress,
+  title         = {ForTress: Bringing Assurance and Determinism for LLM-Driven Fortran-to-Python Translation},
+  author        = {Qinrun Dai and Ruitong Liu and Chien-Wei Huang and Guanhong Tao and Guannan Wei and Yueqi Chen},
+  year          = {2026},
+  eprint        = {2610.22528},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.SE},
+  url           = {https://arxiv.org/abs/2610.22528}
+}
+```
+
 ## License
 
 University of Colorado software research license: source available, for
