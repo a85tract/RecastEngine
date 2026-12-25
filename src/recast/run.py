@@ -53,6 +53,7 @@ from recast.model import (
 from recast.observe import RunEvent, RunEventAction, RunEventEntity, RunObserver
 from recast.plugins.recipe import Recipe, Stage
 from recast.plugins.store import FindingStore
+from recast.recipes import golden_toolchain
 from recast.registry import REGISTRY, Registry
 from recast.workspace_resources import resolve_workspace_resources
 
@@ -685,7 +686,13 @@ def _run_recipe(
         stage is *told* is a path, what a recipe and a plan *carry* is the
         portable ``{"$workspace": "..."}`` form.
         """
-        merged = {**stage.config, **config.get("stages", {}).get(stage.plugin, {})}
+        merged = {
+            **stage.config,
+            # The run's toolchain (top-level ``fc``/``cc``) reaches the
+            # oracles that compile; the stage's own table still wins.
+            **golden_toolchain(config, stage.plugin),
+            **config.get("stages", {}).get(stage.plugin, {}),
+        }
         return cast(dict[str, Any], resolve_workspace_resources(merged, workspace))
 
     def call_config(stage: Stage) -> dict[str, Any]:
@@ -698,7 +705,16 @@ def _run_recipe(
         scope to one reads it, while one that cannot (composition describes
         the whole tree regardless, by design) ignores it."""
         invocation = {"range": config["range"]} if config.get("range") else {}
-        return {"root": root, "output": output, **invocation, **stage_config(stage)}
+        # The run's workspace as well: what a stage may share across the
+        # units of one run (an oracle's compiled objects) lives there,
+        # beside the per-unit workspaces the call is handed.
+        return {
+            "root": root,
+            "output": output,
+            "run_workspace": workspace,
+            **invocation,
+            **stage_config(stage),
+        }
 
     # An executor stage is not a step: it declares the executor every stage
     # that runs something receives as an argument. The requirement is
@@ -1915,6 +1931,7 @@ def _store_config(config: dict[str, Any], default_root: Path) -> dict[str, Any]:
     prepared = dict(config)
     prepared.pop("range", None)
     prepared.pop("output", None)
+    prepared.pop("run_workspace", None)
     root = Path(prepared.pop("root", "."))
     store_root = Path(prepared.pop("store_root", default_root))
     if not store_root.is_absolute():

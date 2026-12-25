@@ -69,6 +69,36 @@ def _require_backend() -> None:
         ) from exc
 
 
+def companion_scopes(companions: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Module -> {name: spelling} over every companion: the names a scope's
+    own ``use <module>`` binds, in that module's namespace, spelled as
+    ``companion_tables`` spells them. The table the module-wide
+    ``companion_globals`` cannot be: there the first companion to declare a
+    name wins, and RRTMG's sixteen ``rrlw_kgNN`` all declare ``absa``, each
+    used by its own internal procedure of taumol."""
+    from recast.transform.numpy.constants import defined_module_parameters
+    from recast.transform.numpy.vocabulary import pysafe
+
+    aliases = _aliases(companions)
+    scopes: dict[str, dict[str, str]] = {}
+    for companion in companions:
+        record = companion["record"]
+        alias = companion.get("alias") or aliases[id(companion)]
+        defined = (
+            defined_module_parameters(companion["constants"])
+            if companion.get("constants")
+            else set()
+        )
+        scope = scopes.setdefault(_module_of(companion), {})
+        for parameter in record["module_parameters"]:
+            name = parameter["name"]
+            attr = pysafe(name.upper()) if name.upper() in defined else pysafe(name)
+            scope.setdefault(name, f"{alias}.{attr}")
+        for state in record["module_state"]:
+            scope.setdefault(state["name"], f"{alias}.{pysafe(state['name'])}")
+    return scopes
+
+
 def companion_tables(
     companions: list[dict[str, Any]],
 ) -> tuple[tuple[dict[str, Any], ...], dict[str, Remote], dict[str, str], tuple[str, ...]]:
@@ -128,6 +158,25 @@ def companion_tables(
         only = companion.get("only")
         reverse = {v: k for k, v in renames.items()}
         visible = None if only is None else set(only)
+        # Nor is an entity the sibling keeps private (F2018 8.5.2): MFC's
+        # m_surface_tension (``private; public :: ...``) declares its own
+        # ``is1``, and m_riemann_solver_hllc, which uses it before
+        # m_riemann_state, means m_riemann_state's public one.
+        hidden = (
+            {
+                str(e["name"])
+                for e in (*record["module_parameters"], *record["module_state"])
+                if str(e["name"]) not in set(record.get("public") or ())
+            }
+            if record.get("default_private")
+            else set(record.get("private") or ())
+        )
+        if hidden:
+            visible = (
+                {e["name"] for e in (*record["module_parameters"], *record["module_state"])}
+                if visible is None
+                else visible
+            ) - hidden
         for parameter in record["module_parameters"]:
             name = parameter["name"]
             if visible is not None and name not in visible:
@@ -174,6 +223,7 @@ def _bind_borrowed_bounds(
     import re
 
     from recast.fortran.interface import CONFLICTING_BOUNDS
+    from recast.transform.numpy.constants import defined_module_parameters
     from recast.transform.numpy.names import USE_STATEMENT
     from recast.transform.numpy.vocabulary import pysafe
 
@@ -183,6 +233,13 @@ def _bind_borrowed_bounds(
         )
 
     by_module = {_module_of(c): (c.get("alias") or aliases[id(c)], c["record"]) for c in companions}
+    # A companion's parameter as its constants file spells it (upper-case
+    # where the file defines it), as ``companion_tables`` binds the ones the
+    # reader's USE lets in.
+    defined = {
+        _module_of(c): defined_module_parameters(c["constants"]) if c.get("constants") else set()
+        for c in companions
+    }
     for companion in companions:
         record = companion["record"]
         alias = companion.get("alias") or aliases[id(companion)]
@@ -193,6 +250,14 @@ def _bind_borrowed_bounds(
             borrowed += [
                 c["allocated_dims"] for c in components.values() if c.get("allocated_dims")
             ]
+        # And an explicit-shape array's declared bounds: RRTMG's rrsw_wvn
+        # declares ``nspa(jpb1:jpb2)`` with parrrsw's ``jpb1``, which taumol16's
+        # ``nspa(16)`` shifts by and whose USE lists do not name (a NameError).
+        borrowed += [
+            state["dims"]
+            for state in record.get("module_state", ())
+            if state.get("dims") and all(isinstance(d, dict) for d in state["dims"])
+        ]
         for bounds in borrowed:
             if bounds == CONFLICTING_BOUNDS:
                 continue
@@ -218,14 +283,17 @@ def _bind_borrowed_bounds(
                     if name not in items:
                         continue
                     module = match.group(1).lower()
+                    remote = items[name]
                     if module in by_module:
                         home_alias = by_module[module][0]
+                        if remote.upper() in defined[module]:
+                            remote = remote.upper()
                     else:
                         home_alias = f"_{module}"
                         line = f"import {module}_numpy as {home_alias}"
                         if line not in imports:
                             imports.append(line)
-                    globals_[name] = f"{home_alias}.{pysafe(items[name])}"
+                    globals_[name] = f"{home_alias}.{pysafe(remote)}"
                     break
                 else:
                     for other_alias, other in by_module.values():
@@ -267,6 +335,118 @@ def _module_of(companion: dict[str, Any]) -> str:
     return str(companion.get("module") or companion["record"].get("module", "")).lower()
 
 
+def _constants_over_refused(record: dict[str, Any], refused: dict[str, str]) -> dict[str, Any]:
+    """The constants record with every parameter written over a refused
+    use-imported name turned into a skip that names it.
+
+    The frontend classified ``real(dp), parameter :: floor = 2 * safe_min``
+    as an expression over a known name because ``safe_min`` is use-imported
+    from a constants module; the resolver then could not spell ``safe_min``.
+    Rendered, the line would be ``2 * None`` and the constants file would
+    fail to import, taking every subprogram of the unit with it. Skipped, it
+    is one more deferred entity, refused where it is read like the one it
+    was written over. A record with nothing over a refused name is returned
+    as it is.
+    """
+    if not refused:
+        return record
+
+    def _references(payload: Any) -> set[str]:
+        found: set[str] = set()
+        if isinstance(payload, dict):
+            if payload.get("t") in ("ref", "index"):
+                found.add(str(payload.get("v", "")).lower())
+            for key in ("args", "elements"):
+                for item in payload.get(key) or ():
+                    found |= _references(item)
+        elif isinstance(payload, list):
+            for item in payload:
+                found |= _references(item)
+        return found
+
+    def _over(parameter: dict[str, Any]) -> dict[str, Any]:
+        kind, payload = parameter.get("kind"), parameter.get("payload")
+        names: set[str] = set()
+        if kind == "ref":
+            names = {str(payload).lower()}
+        elif kind in ("expr", "array"):
+            names = _references(payload)
+        hit = sorted(n for n in names if n in refused)
+        if not hit:
+            return parameter
+        reason = "; ".join(f"use-imported {n} is deferred: {refused[n]}" for n in hit)
+        return {**parameter, "kind": "skip", "payload": reason}
+
+    return {
+        **record,
+        "module_parameters": [_over(p) for p in record.get("module_parameters", ())],
+        "local_parameters": [_over(p) for p in record.get("local_parameters", ())],
+    }
+
+
+def _constants_over_resolved(
+    record: dict[str, Any], use: dict[str, Any] | None, kind_map: dict[str, str]
+) -> dict[str, Any]:
+    """The constants record with every module parameter the frontend skipped
+    over an unknown name classified again, now that the translate stage has
+    resolved the unit's use-imported constants.
+
+    FATES's ``gsmin0 = 101325.0_r8/(rgas_J_K_kmol * 293.15)*umol_per_kmol/rsmax0``
+    reads two constants ``use FatesConstantsMod`` imports. A tree whose
+    constants modules are named on the translate stage alone gives the
+    frontend no way to know them, so the parameter was a ``# SKIPPED`` line
+    and the first body to read ``GSMIN0`` raised ``NameError``. The names
+    resolved here (with their declared kinds) are the ones the use-constants
+    file defines and the constants file star-imports; the parameters are
+    taken in declaration order, so one written over a re-classified one
+    follows it. A name still unknown keeps the skip and its reason.
+    """
+    if not use:
+        return record
+    from recast.fortran.constants import Kinds, classify_init
+
+    resolved: dict[str, str | None] = {}
+    for entry in use.get("resolved") or ():
+        if not entry.get("requested"):
+            continue
+        kind = entry.get("kind_dtype") or ("int" if entry.get("dtype") == "int" else None)
+        resolved[str(entry["name"]).lower()] = kind
+    parameters = list(record.get("module_parameters", ()))
+    if not resolved or not any(
+        p.get("kind") == "skip" and str(p.get("payload", "")).startswith("unknown name")
+        for p in parameters
+    ):
+        return record
+    known = {str(p["name"]).lower() for p in parameters if p.get("kind") != "skip"}
+    known |= set(resolved)
+    dtypes: dict[str, str | None] = {**resolved}
+    dtypes.update({str(p["name"]).lower(): p.get("dtype") for p in parameters})
+    kinds_map = {str(k).lower(): v for k, v in kind_map.items()}
+    out: list[dict[str, Any]] = []
+    for parameter in parameters:
+        name = str(parameter["name"]).lower()
+        if (
+            parameter.get("kind") == "skip"
+            and str(parameter.get("payload", "")).startswith("unknown name")
+            and parameter.get("init_expr")
+            and parameter.get("base_type") in ("REAL", "INTEGER", "DOUBLE")
+        ):
+            info: dict[str, Any] = {}
+            kind, payload = classify_init(
+                str(parameter["init_expr"]),
+                known,
+                kinds=Kinds(kinds_map, dtypes, name, parameter.get("dtype")),
+                info=info,
+            )
+            if kind != "skip":
+                parameter = {**parameter, "kind": kind, "payload": payload}
+                if info.get("storage"):
+                    parameter["storage"] = info["storage"]
+                known.add(name)
+        out.append(parameter)
+    return {**record, "module_parameters": out}
+
+
 def _scaffolding_names() -> set[str]:
     """Every emitted name that is machinery rather than data.
 
@@ -293,7 +473,10 @@ def _scaffolding_names() -> set[str]:
     # already scaffolding because they are defined in the runtime, but the
     # names they are caught under are not defined anywhere a reader could
     # find them.
-    names |= {"_out", "_g", "_be", "_lc", "_le"}
+    # ``_aif`` holds an arithmetic IF's expression for its three-way test.
+    # ``_rd``/``_rdv`` hold a READ's implied-DO values for the stores after
+    # the statement (``_read_implied_do``): the dataflow is to the elements.
+    names |= {"_out", "_g", "_be", "_lc", "_le", "_aif", "_rd", "_rdv"}
     # The backend spells some intrinsics as bare Python builtins -- abs, int,
     # max, len. They are its vocabulary, so it declares them; a verifier that
     # skipped builtin-looking names on its own would drop real dataflow on a
@@ -365,6 +548,7 @@ class NumpyTranslation(Transform):
         if declared is None:
             declared = facts.provenance.get("companions", [])
         records, remotes, companion_globals, companion_imports = companion_tables(declared)
+        scopes = companion_scopes(declared)
         use = config.get("use_constants")
         # The map the generated module resolves use-imported names through is
         # derived from what resolve() was actually asked for -- the pipeline
@@ -377,17 +561,36 @@ class NumpyTranslation(Transform):
             if use
             else {}
         )
+        # The use-imported names the fold could not spell (a kind past
+        # double, an initializer the compiler folded at a width this target
+        # cannot): bound as refused in the table, refused where read, and a
+        # module parameter of this unit written over one is refused with
+        # them -- rendered, it would be arithmetic over ``None`` the moment
+        # the constants file imported.
+        use_parameter_refusals = dict(use.get("refused") or {}) if use else {}
+        constants_record = _constants_over_refused(
+            _constants_over_resolved(facts.constants, use, facts.interface.get("kind_map") or {}),
+            use_parameter_refusals,
+        )
 
         assembler = Subprograms(
             record=facts.interface,
-            constants=facts.constants,
+            constants=constants_record,
             profile=PROFILES[config.get("profile", DEFAULT)],
             companions=records,
             use_parameters=use_parameters,
             use_parameter_types=use_parameter_types,
+            use_parameter_refusals=use_parameter_refusals,
             companion_globals=companion_globals,
+            companion_scopes=scopes,
             externals=facts.provenance.get("externals", {}),
             stub_procedures=frozenset(facts.interface.get("stub_procedures") or ()),
+            stub_noops=frozenset(facts.interface.get("stub_noop_procedures") or ()),
+            stub_loggers={
+                str(k): (str(v[0]), str(v[1]))
+                for k, v in (facts.interface.get("stub_log_procedures") or {}).items()
+            },
+            mpi_ranks=int(config.get("mpi_ranks") or 0),
             remotes=remotes,
             function_stubs=config.get("function_stubs", {}),
             statement_stubs=config.get("statement_stubs", {}),
@@ -400,6 +603,11 @@ class NumpyTranslation(Transform):
             patches=config.get("patches", {}),
             poison_undefined=bool(config.get("poison_undefined", False)),
             poison_integers=bool(config.get("poison_integers", False)),
+            lane_nests=bool(config.get("lane_nests", True)),
+            log_writes=bool(config.get("log_writes", False)),
+            compiled_externals=bool(config.get("compiled_externals", False)),
+            vectorized_loops=dict(config.get("vectorized_loops") or {}),
+            sequence_views=bool(config.get("sequence_views", False)),
             deferred_handler=self._handler(config),
         )
         module = facts.interface["module"]
@@ -423,11 +631,11 @@ class NumpyTranslation(Transform):
             extern.append((use_stem, sum(1 for e in use["resolved"] if e["requested"])))
         files: dict[Path, bytes] = {
             Path(f"{module}_numpy.py"): text.encode(),
-            Path(f"{stem}.py"): constants_module(facts.constants, extern=tuple(extern)).encode(),
+            Path(f"{stem}.py"): constants_module(constants_record, extern=tuple(extern)).encode(),
         }
         if use:
             files[Path(f"{use_stem}.py")] = use_constants_module(
-                use["resolved"], use["module_name"]
+                use["resolved"], use["module_name"], refused=use_parameter_refusals
             ).encode()
 
         # Every import the header makes has to be answered by a file this
@@ -498,6 +706,12 @@ class NumpyTranslation(Transform):
                     else {}
                 ),
                 "source_digest": facts.provenance.get("digest"),
+                # Type-bound calls on ``class(...)`` objects, resolved to the
+                # declared type's implementation where the dynamic type
+                # could have chosen an extension's: ``{subprogram:
+                # {"obj%method": "module.procedure (...)"}}``, so the gate's
+                # verdict is read against the choice this translation made.
+                **({"dispatch": dispatch} if (dispatch := _dispatch_choices(report)) else {}),
                 "companions": [c["alias"] for c in config.get("companions", [])],
                 "renames": renames,
                 "rwset": self._rwset_protocol(
@@ -621,14 +835,16 @@ class NumpyTranslation(Transform):
         which the frontend computed per block) with the emitted line spans
         this Transform produced for them. Deferred blocks are left out: a
         ``raise NotImplementedError`` is not a translation, and the gate's
-        job is to judge translations.
+        job is to judge translations. A block deferred *in place* -- one
+        statement refused inside a translated construct -- is a translation
+        and stays in, marked ``in_place`` so the gate knows to check it.
         """
         from recast.fortran.interface import emit_name
         from recast.transform.numpy.vocabulary import RESERVED, pysafe
 
         blocks = []
         for entry in report:
-            if entry["status"] == "agent_queue":
+            if entry["status"] == "agent_queue" and not entry.get("in_place"):
                 continue
             effects = facts.effects.get(f"{unit.uid}/{entry.get('key', entry['subprogram'])}", {})
             sets = next((b for b in effects.get("blocks", []) if b["id"] == entry["block"]), None)
@@ -646,15 +862,25 @@ class NumpyTranslation(Transform):
                     "reads": sets["reads"],
                     "writes": sets["writes"],
                     "lines": entry["py_lines"],
+                    # The source lines the block came from: the stable half
+                    # of a waiver key (``sub/L<lo>-L<hi>``), since block
+                    # numbers shift whenever the chunking does.
+                    "source": list(entry["src_span"]),
                     # Names read only as arguments of a call a framework
                     # stub replaced: the source counts them, the stub drops
                     # them, and the gate is told which they were.
                     "dropped_reads": entry.get("dropped_reads") or [],
+                    # Deferred in place: the span is a translation around
+                    # a refused statement, checked although it is queued.
+                    "in_place": bool(entry.get("in_place")),
                 }
             )
         names: dict[str, str] = {}
         for table in renames.values():
             names.update(table)
+        # A SAVEd local is emitted as module state ``<sub>__<local>``; on the
+        # source side it is the local.
+        names.update(getattr(assembler, "saved_names", {}))
         # ``use, intrinsic :: iso_fortran_env, only: stdout => output_unit``
         # reads ``stdout`` on the source side and ``_iso_fortran_env.
         # output_unit`` on this one. The alias rule below undoes exactly that
@@ -684,7 +910,11 @@ class NumpyTranslation(Transform):
                 }
                 # The siblings' procedures too: `_wv.wv_sat_svp_water(t)` is a
                 # call, and without these the alias rule would read it as data.
+                # Under the spelling the sibling's file defines them by as
+                # well: FATES's bound ``copy`` is ``_fatesc.copy_``, and the
+                # bare name alone read the suffixed one back as data.
                 | {remote.name for remote in assembler.remotes.values()}
+                | {pysafe(remote.name) for remote in assembler.remotes.values()}
                 # ... and the stubbed modules' (the frontend's list): a call to
                 # a stand-in function is a call, not a read of its name.
                 | {pysafe(name) for name in facts.interface.get("stub_procedures") or ()}
@@ -769,3 +999,12 @@ def factory(**config: Any) -> NumpyTranslation:
     the tables are per-module, and a Transform instance is per-run."""
     del config
     return NumpyTranslation()
+
+
+def _dispatch_choices(report: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """The block report's ``dispatch`` entries, gathered per subprogram."""
+    choices: dict[str, dict[str, str]] = {}
+    for entry in report:
+        for call, target in (entry.get("dispatch") or {}).items():
+            choices.setdefault(str(entry["subprogram"]), {})[call] = target
+    return choices

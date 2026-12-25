@@ -49,6 +49,121 @@ __all__ = [
 
 LEADING_ZERO = re.compile(r"^0\d")
 
+QUAD_RUNTIME = '''
+class _FQuad:
+    """A binary128 value, as gfortran's real(16) holds it: every operation
+    correctly rounded to a 113-bit significand (round to nearest, ties to
+    even), an operand of a narrower kind converted exactly, a store into a
+    double rounded once (``float``). NumPy scalars defer to it; an array is
+    not taken."""
+
+    __slots__ = ("m",)
+    __array_ufunc__ = None
+    PREC = 113
+
+    def __init__(self, m):
+        self.m = m
+
+    @staticmethod
+    def exact(x):
+        from mpmath import libmp
+
+        if isinstance(x, _FQuad):
+            return x.m
+        if isinstance(x, (bool, np.bool_, np.ndarray)):
+            return None
+        if isinstance(x, (int, np.integer)):
+            return libmp.from_int(int(x))
+        if isinstance(x, (float, np.floating)):
+            return libmp.from_float(float(x))
+        return None
+
+    @classmethod
+    def of(cls, x):
+        m = cls.exact(x)
+        if m is None:
+            raise TypeError(f"no binary128 value of {type(x).__name__}")
+        return cls(m)
+
+    @classmethod
+    def literal(cls, text):
+        from decimal import Decimal
+        from fractions import Fraction
+
+        from mpmath import libmp
+
+        exact = Fraction(Decimal(text))
+        return cls(libmp.from_rational(exact.numerator, exact.denominator, cls.PREC, "n"))
+
+    def _op(self, other, name, swap=False):
+        from mpmath import libmp
+
+        o = _FQuad.exact(other)
+        if o is None:
+            return NotImplemented
+        a, b = (o, self.m) if swap else (self.m, o)
+        return _FQuad(getattr(libmp, name)(a, b, self.PREC, "n"))
+
+    def __add__(self, o):
+        return self._op(o, "mpf_add")
+
+    def __radd__(self, o):
+        return self._op(o, "mpf_add", True)
+
+    def __sub__(self, o):
+        return self._op(o, "mpf_sub")
+
+    def __rsub__(self, o):
+        return self._op(o, "mpf_sub", True)
+
+    def __mul__(self, o):
+        return self._op(o, "mpf_mul")
+
+    def __rmul__(self, o):
+        return self._op(o, "mpf_mul", True)
+
+    def __truediv__(self, o):
+        return self._op(o, "mpf_div")
+
+    def __rtruediv__(self, o):
+        return self._op(o, "mpf_div", True)
+
+    def __neg__(self):
+        from mpmath import libmp
+
+        return _FQuad(libmp.mpf_neg(self.m))
+
+    def __pos__(self):
+        return self
+
+    def __pow__(self, n):
+        from mpmath import libmp
+
+        if not isinstance(n, (int, np.integer)):
+            return NotImplemented
+        return _FQuad(libmp.mpf_pow_int(self.m, int(n), self.PREC, "n"))
+
+    @staticmethod
+    def atan2(y, x):
+        from mpmath import libmp
+
+        wide = libmp.mpf_atan2(_FQuad.of(y).m, _FQuad.of(x).m, 256, "n")
+        return _FQuad(libmp.mpf_pos(wide, _FQuad.PREC, "n"))
+
+    def __float__(self):
+        from fractions import Fraction
+
+        sign, man, exp, _ = self.m
+        value = Fraction(man) * Fraction(2) ** exp
+        return float(-value if sign else value)
+
+    def __repr__(self):
+        return f"_FQuad({float(self)!r})"
+'''
+"""The binary128 value a constants file carries when a constant is folded in
+it (``storage == "quad"``); inlined into that file, which imports nothing but
+NumPy and, on first use, mpmath."""
+
 
 def constants_module(record: dict[str, Any], *, extern: tuple[tuple[str, int], ...] = ()) -> str:
     """The generated constants file for one module, from its constants record.
@@ -76,8 +191,12 @@ def constants_module(record: dict[str, Any], *, extern: tuple[tuple[str, int], .
         lines.append("")
 
     lines.append("# ----- module-level parameters")
-    for parameter in record["module_parameters"]:
-        lines.append(_module_parameter(parameter, source_name))
+    parameters = [
+        _module_parameter(parameter, source_name) for parameter in record["module_parameters"]
+    ]
+    if any("_FQuad" in line for line in parameters if not line.startswith("#")):
+        lines += [*QUAD_RUNTIME.strip("\n").splitlines(), ""]
+    lines.extend(parameters)
     lines.append("")
 
     lines.append("# ----- subprogram-local parameters")
@@ -232,6 +351,8 @@ def _module_parameter(parameter: dict[str, Any], source: str) -> str:
         return f"{name} = {'True' if payload else 'False'}  {where}"
     if kind == "str":
         return f"{name} = {payload!r}  {where}"
+    if kind == "quad":
+        return f"{name} = _FQuad.literal('{payload}')  {where} [binary128]"
     if kind == "ref":
         return f"{name} = {_stored(payload.upper(), parameter)}  {where}"
     if kind == "expr":
@@ -240,6 +361,8 @@ def _module_parameter(parameter: dict[str, Any], source: str) -> str:
             return f"# SKIPPED {name} = {parameter['init_expr']}  ({quotient[1]}) {where}"
         if quotient is not None:
             return f"{name} = {quotient[0]}  {where}"
+        if parameter.get("storage") == "fold32":
+            return f"{name} = np.float64(np.float32({_single_fold(payload)}))  {where}"
         return f"{name} = {_stored(_typed_expression(payload), parameter)}  {where}"
     return f"# SKIPPED {name} = {parameter['init_expr']}  ({payload}) {where}"
 
@@ -248,6 +371,9 @@ def _local_parameter(parameter: dict[str, Any]) -> str:
     constant = parameter["const"]
     kind, payload = parameter["kind"], parameter["payload"]
     about = f"# local param {parameter['name']} in {parameter['subprogram']}"
+    if kind == "quad" or parameter.get("storage") == "quad":
+        # The binary128 value is a module constant's only (``QUAD_RUNTIME``).
+        return f"# SKIPPED {constant}  (binary128 local parameter) {about}"
     if kind == "array":
         return (
             f"{constant} = {_array(payload, bare=True)}"
@@ -263,6 +389,11 @@ def _local_parameter(parameter: dict[str, Any]) -> str:
         return f"{constant} = {'True' if payload else 'False'}  {about}"
     if kind == "str":
         return f"{constant} = {payload!r}  {about}"
+    if kind == "expr" and parameter.get("storage") == "fold32":
+        value = f"np.float64(np.float32({_single_fold(payload)}))"
+        if parameter.get("form") == "parameter_stmt":
+            return f"{constant} = {value}"
+        return f"{constant} = {value}  {about}"
     if kind in ("ref", "expr"):
         value = _stored(payload.upper() if kind == "ref" else _typed_expression(payload), parameter)
         # The F77 PARAMETER-statement form historically emitted these bare;
@@ -337,15 +468,18 @@ INTRINSIC_SPELLING = {
 
 ``mod`` is ``np.fmod``, the remainder with the dividend's sign that
 Fortran's MOD is (F2018 16.9, MOD); ``modulo`` is ``np.mod``, the floored
-one. Both were ``np.mod``, so ``mod(-7, 3)`` was 2 where gfortran folds -1
-(FNP-D0025). ``nint`` and ``sign`` are not here: neither has a NumPy
+one (FNP-D0025). ``nint`` and ``sign`` are not here: neither has a NumPy
 function that means it, and ``_call`` spells them."""
 
 INQUIRY_SPELLING = {
     "digits": "53",
     "epsilon": "np.finfo(np.float64).eps",
     "huge": "np.finfo(np.float64).max",
+    "maxexponent": "1024",
+    "minexponent": "-1021",
+    "precision": "15",
     "radix": "2",
+    "range": "307",
     "tiny": "np.finfo(np.float64).tiny",
 }
 """Type inquiries: the argument only says which type is being asked about.
@@ -354,6 +488,59 @@ recorded as asked about."""
 
 DIGITS = {"float32": "24", "float64": "53", "int32": "31", "int64": "63"}
 """DIGITS per kind: a real's mantissa bits, an integer's magnitude bits."""
+
+
+SINGLE_FOLD_SPELLING = {
+    "abs": "np.abs",
+    "acos": "np.arccos",
+    "asin": "np.arcsin",
+    "atan": "np.arctan",
+    "cos": "np.cos",
+    "exp": "np.exp",
+    "log": "np.log",
+    "log10": "np.log10",
+    "sin": "np.sin",
+    "sqrt": "np.sqrt",
+    "tan": "np.tan",
+}
+"""An intrinsic in a single-precision fold: evaluated in double, rounded to
+single (``fold32``)."""
+
+
+def _single_call(name: str, arguments: list[str], kind: str | None = None) -> str:
+    if name in ("real", "float"):
+        return f"np.float32({arguments[0]})"
+    if name == "nint":
+        # An integer, exact from the single operand widened.
+        return _nint(f"np.float64({arguments[0]})", kind or "int32")
+    if name in ("aint", "anint"):
+        # A whole number of the single operand: exact, so rounding the
+        # double's to single changes nothing.
+        x = f"np.float64({arguments[0]})"
+        return f"np.float32({_rounded(x) if name == 'anint' else f'np.trunc({x})'})"
+    widened = ", ".join(f"np.float64({a})" for a in arguments)
+    return f"np.float32({SINGLE_FOLD_SPELLING[name]}({widened}))"
+
+
+def _single_fold(tokens: list[dict[str, Any]]) -> str:
+    """A constant expression the compiler folds in single (``fold32``),
+    re-spelled so NumPy evaluates it in float32: every real leaf a
+    ``np.float32``, an integer converted where it meets one (NumPy's rule for
+    a Python integer beside a float32 is Fortran's), each operation rounded
+    to single; an intrinsic evaluated in double and rounded once."""
+    spelled = []
+    for token in tokens:
+        if token["t"] == "ref":
+            name = token["v"].upper()
+            spelled.append(f"np.float32({name})" if token.get("dtype") == "float32" else name)
+        elif token["t"] in ("real", "real32"):
+            spelled.append(f"np.float32('{token['v']}')")
+        elif token["t"] == "call":
+            arguments = [_single_fold(argument) for argument in token["args"]]
+            spelled.append(_single_call(token["v"], arguments, token.get("kind")))
+        else:  # int literals and operators pass through
+            spelled.append(token["v"])
+    return " ".join(spelled)
 
 
 def _expression(tokens: list[dict[str, Any]]) -> str:
@@ -366,6 +553,8 @@ def _expression(tokens: list[dict[str, Any]]) -> str:
     for token in tokens:
         if token["t"] == "ref":
             spelled.append(token["v"].upper())
+        elif token["t"] == "real" and token.get("dtype") == "float128":
+            spelled.append(f"_FQuad.literal('{token['v']}')")
         elif token["t"] in ("real", "real32"):
             spelled.append(_real(token["v"], token["t"] == "real32"))
         elif token["t"] == "call":
@@ -430,6 +619,8 @@ def _token_types(tokens: list[dict[str, Any]]) -> dict[str, str | None]:
 
 
 _INTEGER_CALLS = frozenset({"int", "np.int32", "np.int64", PYTHON_QUOTIENT, PYTHON_POWER})
+
+
 _PROMOTING_CALLS = frozenset({"max", "min", "abs", "np.abs", "np.sign", "np.mod", "np.fmod"})
 
 
@@ -514,6 +705,11 @@ def _signed_exponent(node: ast.AST) -> bool:
     return not (isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value >= 0)
 
 
+INTEGER_CALLS = frozenset({"int", "nint", "floor", "ceiling"})
+"""The conversions whose value is an INTEGER: an operand of an integer
+quotient as much as a literal is (``int(x) / 2``, ``nint(x) / 2``)."""
+
+
 def _integer_quotient(
     tokens: list[dict[str, Any]], parameter: dict[str, Any]
 ) -> tuple[str | None, str] | None:
@@ -521,25 +717,37 @@ def _integer_quotient(
     token route spelled Python's real division (``HBS = FBS / 2`` is 1.5
     where the compiler has 1; ledger #32 row 18). The one shape this flat
     token list can spell exactly is a single quotient of two integer
-    operands, ``int(_f_int_div(A, B))``: truncation toward zero, exact for
-    every integer, and the Python ``int`` it always was. It was
-    ``int(A / B)``, which divides in binary64 -- ``k8 / 1_i8`` with ``k8 =
-    2**53 + 1`` came out 2**53, where the same quotient inside a REAL
-    constant already went through ``_f_int_div``. Anything richer is refused
-    with the reason rather than folded wrong. ``None`` when the expression
-    is not an integer quotient at all."""
+    operands, ``int(_f_int_div(A, B))`` (truncation toward zero, exact for
+    every integer, where ``int(A / B)`` divided in binary64);
+    anything richer is refused with the reason rather than folded wrong.
+    ``None`` when the expression is not an integer quotient at all.
+
+    A REAL constant that is the same single quotient (``h = 7 / 2``,
+    ``h = nint(x) / 2``) divides the integers first as well -- 3.0, where
+    the real division spelled 3.5 -- and is converted to its kind after;
+    a richer REAL expression is left as it was spelled."""
     declared = str(parameter.get("dtype") or parameter.get("base_type") or "").lower()
-    if not declared.startswith("int"):
+    real = declared in ("float32", "float64")
+    if not (declared.startswith("int") or real):
         return None
     if not any(t["t"] == "op" and t["v"] == "/" for t in tokens):
         return None
+    sign = ""
+    if len(tokens) == 4 and tokens[0]["t"] == "op" and tokens[0]["v"] in ("-", "+"):
+        # ``-7 / 2`` is ``-(7 / 2)`` in Fortran; truncation is symmetric
+        sign, tokens = tokens[0]["v"], tokens[1:]
     operands = (tokens[0], tokens[-1])
     plain = all(
-        t["t"] in ("int", "ref", "index") and t.get("dtype", "int") == "int" for t in operands
+        (t["t"] in ("int", "ref", "index") or (t["t"] == "call" and t["v"] in INTEGER_CALLS))
+        and t.get("dtype", "int") == "int"
+        for t in operands
     )
     if len(tokens) == 3 and tokens[1] == {"t": "op", "v": "/"} and plain:
         numerator, denominator = _expression(tokens[:1]), _expression(tokens[2:])
-        return f"int({PYTHON_QUOTIENT}({numerator}, {denominator}))", ""
+        quotient = f"{sign}int({PYTHON_QUOTIENT}({numerator}, {denominator}))"
+        return (_stored(f"np.float64({quotient})", parameter) if real else quotient), ""
+    if real:
+        return None
     return None, "integer division inside a larger expression: not spelled by this renderer"
 
 
@@ -549,14 +757,27 @@ def _call(token: dict[str, Any]) -> str:
     if name in INQUIRY_SPELLING:
         return _inquiry(name, token.get("asked") or dtype)
     arguments = ", ".join(_expression(argument) for argument in token["args"])
-    if name == "nint":
-        return _nint(_expression(token["args"][0]), token.get("kind") or "int32")
-    if name == "sign":
-        return _sign(token["args"])
+    if name == "atan2" and any(
+        leaf.get("dtype") == "float128" for argument in token["args"] for leaf in argument
+    ):
+        return f"_FQuad.atan2({arguments})"
     if name in ("real", "float", "dble") and dtype == "float32":
         # ``real(x)`` is the default real: single, then widened by whatever
         # arithmetic it meets -- exact, where ``np.float64(x)`` was not.
         return f"np.float32({arguments})"
+    if name == "sign":
+        return _sign(token["args"])
+    if name == "nint":
+        return _nint(_expression(token["args"][0]), token.get("kind") or "int32")
+    if name in ("floor", "ceiling"):
+        # An integer of the kind, exact: the whole number below (above) is.
+        x = _expression(token["args"][0])
+        whole = "np.floor" if name == "floor" else "np.ceil"
+        return f"np.{token.get('kind') or 'int32'}({whole}({x}))"
+    if name in ("aint", "anint"):
+        x = _expression(token["args"][0])
+        value = _rounded(x) if name == "anint" else f"np.trunc({x})"
+        return f"np.float32({value})" if dtype == "float32" else value
     return f"{INTRINSIC_SPELLING.get(name, name)}({arguments})"
 
 
@@ -578,20 +799,6 @@ def _inquiry(name: str, asked: str | None) -> str:
     return INQUIRY_SPELLING[name]
 
 
-def _nint(x: str, kind: str) -> str:
-    """Fortran NINT, as an integer of ``kind``: the nearest integer, a half
-    away from zero (F2018 16.9, NINT).
-
-    ``np.rint`` -- what this was -- rounds a half to even and answers a
-    float, so ``nint(2.5_r8)`` was 2.0 where gfortran folds 3 (FNP-D0025).
-    Nor ``floor(x + 0.5)``: the addition rounds, and 0.49999999999999994
-    comes out 1. ``trunc(x)`` and ``x - trunc(x)`` are exact in binary
-    floating point, doubling the fraction is exact, and its truncation is
-    -1, 0 or 1 exactly as the fraction reaches a half.
-    """
-    return f"np.{kind}(np.trunc({x}) + np.trunc(2 * (({x}) - np.trunc({x}))))"
-
-
 def _sign(arguments: list[list[dict[str, Any]]]) -> str:
     """Fortran SIGN(a, b): ``|a|`` with the sign of ``b`` (F2018 16.9, SIGN).
 
@@ -608,10 +815,31 @@ def _sign(arguments: list[list[dict[str, Any]]]) -> str:
     return f"np.copysign(np.abs({a}), {b})"
 
 
+def _rounded(x: str) -> str:
+    """The nearest whole number to ``x``, a half away from zero, as a REAL:
+    ``trunc(x)`` and the fraction ``x - trunc(x)`` are exact in binary
+    floating point, doubling the fraction is exact, and its truncation is
+    -1, 0 or 1 exactly as the fraction reaches a half (``floor(x + 0.5)``
+    is not: the addition rounds 0.49999999999999994 up to 1)."""
+    return f"(np.trunc({x}) + np.trunc(2 * (({x}) - np.trunc({x}))))"
+
+
+def _nint(x: str, kind: str) -> str:
+    """Fortran NINT in a constant expression: the integer gfortran folds, of
+    ``kind``. ``np.rint`` -- what this was -- rounds a half to even and
+    answers a float, so ``nint(2.5d0)`` was 2.0 where gfortran folds 3."""
+    return f"np.{kind}({_rounded(x)})"
+
+
 def _stored(value: str, parameter: dict[str, Any]) -> str:
     """The value as the compiler stores it: a single-precision constant is
     rounded to single before it is widened (``storage == "single"``, or a
     real declared single), and says so beside the value."""
+    if parameter.get("storage") == "quad":
+        # Folded in binary128: a double constant takes it rounded once.
+        if parameter.get("dtype") == "float128":
+            return f"_FQuad.of({value})"
+        return f"np.float64(float({value}))"
     single = parameter.get("storage") == "single" or (
         parameter.get("dtype") == "float32" and parameter["kind"] in ("real", "ref", "expr")
     )
@@ -621,11 +849,18 @@ def _stored(value: str, parameter: dict[str, Any]) -> str:
     return f"np.float64({inner})"
 
 
-def use_constants_module(resolved: list[dict[str, Any]], module_name: str) -> str:
+def use_constants_module(
+    resolved: list[dict[str, Any]], module_name: str, *, refused: dict[str, str] | None = None
+) -> str:
     """The use-imported constants, from ``use.resolve``'s dependency-ordered
     records. Rendered from the same ``Expr`` trees the oracle's Fortran
     stand-in renders, which is what makes the two sides agree by construction
-    rather than by review."""
+    rather than by review.
+
+    ``refused`` names the use-imported constants the fold could not spell,
+    with the reason: each is bound ``None`` under an ``AGENT_QUEUE`` comment
+    so the file says what is missing and imports all the same, and every
+    read of it in the translation is a refusal block of its own."""
     lines = [
         '"""Machine-generated by recast — DO NOT EDIT.',
         f"Use-imported constants for module {module_name}; same parsed",
@@ -634,7 +869,10 @@ def use_constants_module(resolved: list[dict[str, Any]], module_name: str) -> st
         "import numpy as np",
         "",
     ]
+    for name, reason in sorted((refused or {}).items()):
+        lines.append(f"{name.upper()} = None  # AGENT_QUEUE: {reason}")
     env: dict[str, str | None] = {}
+    singles: set[str] = set()
     for entry in resolved:
         value = _python(entry["expr"], env)
         # What the compiler stores: a lone single-precision value is rounded
@@ -645,14 +883,23 @@ def use_constants_module(resolved: list[dict[str, Any]], module_name: str) -> st
             storage = fold_check(entry["expr"], entry.get("kind_dtype"))
         except UnsupportedExpression as error:
             raise UnsupportedExpression(f"{entry['name']}: {error}") from error
-        if storage == "single":
+        if storage == "fold32":
+            value = f"np.float64(np.float32({_python_single(entry['expr'], env, singles)}))"
+        elif storage == "single":
             single = value if value.startswith("np.float32(") else f"np.float32({value})"
             value = f"np.float64({single})"
+        elif storage == "array":
+            # Stored element-wise at the declared kind: a default-real
+            # element in a double array is the single value widened, which
+            # is what ``np.float32('0.3')`` inside ``dtype=np.float64`` is.
+            value = f"np.array({value}, dtype={_array_dtype(entry)})"
         if entry.get("dtype") == "int" and typed(entry["expr"], env) == "real":
             # ``integer, parameter :: isecspday = secspday`` over a real:
             # the assignment converts, truncating toward zero, as ``int`` does.
             value = f"int({value})"
         env[entry["name"]] = entry.get("dtype") or typed(entry["expr"], env)
+        if entry.get("kind_dtype") == "float32":
+            singles.add(entry["name"])
         where = f"{PurePath(entry['source']).name}:{entry['line']}"
         lines.append(f"{entry['name'].upper()} = {value}  # {where}")
     return "\n".join(_with_helpers(lines, 6)) + "\n"
@@ -677,6 +924,49 @@ def _with_helpers(lines: list[str], at: int) -> list[str]:
     return [*lines[:at], *(_HELPERS[name] for name in used), *lines[at:]]
 
 
+def _array_dtype(entry: dict[str, Any]) -> str:
+    """The NumPy dtype a use-imported array parameter is stored at: its
+    kind's for a real, the default integer's for an integer, ``object``
+    for character elements (a fixed width would truncate a later, longer
+    assignment) and ``bool_`` for a logical."""
+    kind_dtype = entry.get("kind_dtype")
+    if kind_dtype in ("float32", "float64"):
+        return f"np.{kind_dtype}"
+    return {"int": "np.int32", "str": "object", "bool": "np.bool_"}.get(
+        str(entry.get("dtype")), "np.float64"
+    )
+
+
+def _python_single(expr: Expr, env: dict[str, str | None], singles: set[str]) -> str:
+    """A use-imported constant the compiler folds in single (``fold32``), in
+    NumPy float32: as ``_single_fold`` spells a module's own."""
+    return render(
+        with_integer_division(expr, env=env),
+        real=lambda text: f"np.float32('{text}')",
+        real32=lambda text: f"np.float32('{text}')",
+        integer=lambda text: text,
+        name=lambda text: f"np.float32({text.upper()})" if text in singles else text.upper(),
+        call=lambda fname, args, kind: _single_call(fname, args),
+        dtype=lambda kind: f"np.{kind}",
+        quotient=lambda a, b: f"{PYTHON_QUOTIENT}({a}, {b})",
+        power=lambda a, b: f"{PYTHON_POWER}({a}, {b})",
+        implied=_python_implied,
+        reshape=lambda source, shape: f"np.reshape(np.array({source}), {shape}, order='F')",
+    )
+
+
+def _python_implied(variable: str, parts: list[str]) -> str:
+    """An implied DO in a constructor, spelled as the loop it is: spliced
+    into the enclosing list, Fortran's inclusive bound and signed step."""
+    body, low, high, *step = parts
+    if not step:
+        return f"*[{body} for {variable} in range({low}, ({high}) + 1)]"
+    return (
+        f"*[{body} for {variable} in range({low}, ({high}) + (1 if ({step[0]}) > 0 else -1), "
+        f"{step[0]})]"
+    )
+
+
 def _python(expr: Expr, env: dict[str, str | None] | None = None) -> str:
     if expr.kind == "str":
         return repr(expr.text)  # no arithmetic to fold; a slash in it is text
@@ -694,4 +984,6 @@ def _python(expr: Expr, env: dict[str, str | None] | None = None) -> str:
         dtype=lambda kind: f"np.{kind}",
         quotient=lambda a, b: f"{PYTHON_QUOTIENT}({a}, {b})",
         power=lambda a, b: f"{PYTHON_POWER}({a}, {b})",
+        implied=_python_implied,
+        reshape=lambda source, shape: f"np.reshape(np.array({source}), {shape}, order='F')",
     )

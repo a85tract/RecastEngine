@@ -31,7 +31,11 @@ comes from the project itself: a ``recast_inputs.py`` at the root, whose
 ``prepare(unit, subprogram, inputs, rng)`` shapes each generated draw before
 both sides receive it. Subprograms with deferred blocks are skipped and said
 so: their translation raises ``NotImplementedError`` by construction, and the
-gate's job is to judge translations, not queues.
+gate's job is to judge translations, not queues. A subprogram whose own
+blocks are mechanical can still reach a deferral at run time -- a statement
+deferred in place inside a construct, or a deferred block of a companion it
+calls -- and is then reported deferred by name too (``_deferral``), not as a
+comparison that failed: the same queue, reached one call later.
 
 Not every output is an argument. A subprogram whose only product is the file
 it writes -- ``saveppm(filename, img)``, which declares two inputs and
@@ -48,6 +52,7 @@ import ast
 import contextlib
 import importlib.util
 import keyword
+import linecache
 import operator
 import re
 import shutil
@@ -87,6 +92,70 @@ def _f2py_name(name: str) -> str:
     return str(dict(crackfortran.badnames).get(lowered, lowered))
 
 
+RECORDED_ALLOCATIONS = "_recast_recorded_allocations"
+"""Where the replay notes, on a candidate module, the allocatables it bound
+from a recording (not a Fortran name: none begins with an underscore)."""
+
+
+def _module_storage(holder: Any, spelled: str) -> Any:
+    """The candidate's binding for one module variable, or ``None``.
+
+    Module state is a value at module scope -- a numpy scalar, a buffer, a
+    record, a string. An import or a function found under the same name is
+    not storage and is never rebound: a module-level ``math`` that the
+    mirror or a pin wrote an integer over took every ``math.exp`` in the
+    file down with it.
+    """
+    target = getattr(holder, spelled, None)
+    if isinstance(target, types.ModuleType) or callable(target):
+        return None
+    return target
+
+
+def _record_leaf(holder: Any, variable: str, build: bool = False) -> tuple[Any, str] | None:
+    """``(record, component)`` a recorded ``<var>__<c1>[__<c2>...]`` names on
+    ``holder``: the path of one component of a derived-type module scalar,
+    the recorder's spelling of ``var%c1%c2``. ``None`` unless ``var`` is a
+    record the holder keeps. ``build`` makes a nested record the candidate
+    left unbuilt (a stand-in's ``None`` for ``eqn_idx%adv``) with the
+    holder's own ``_new_derived``, so the value has somewhere to be set."""
+    from recast.transform.numpy.vocabulary import pysafe
+
+    path = [pysafe(part) for part in variable.lower().split("__")]
+    if len(path) < 2 or any(not part for part in path):
+        return None
+    record = _module_storage(holder, path[0])
+    if record is None or not hasattr(record, "__dict__") or isinstance(record, type):
+        return None
+    for part in path[1:-1]:
+        inner = getattr(record, part, None)
+        if inner is None and build and callable(getattr(holder, "_new_derived", None)):
+            inner = holder._new_derived()
+            setattr(record, part, inner)
+        if inner is None or not hasattr(inner, "__dict__"):
+            return None
+        record = inner
+    if not build and not hasattr(record, path[-1]):
+        return None
+    return record, path[-1]
+
+
+def _state_holder(own: Any, own_name: str, module: str) -> Any:
+    """Where the candidate keeps ``module``'s state: its own module for its
+    own, else the ``<module>_numpy`` stand-in (in ``sys.modules``, or bound
+    on the candidate as ``_<module>``); ``None`` where it keeps none."""
+    holder = None
+    if module == own_name or (
+        own is not None and module == own.__name__.lower().removesuffix("_numpy")
+    ):
+        holder = own
+    if holder is None:
+        holder = sys.modules.get(f"{module}_numpy")
+    if holder is None and own is not None:
+        holder = getattr(own, f"_{module}", None)
+    return holder
+
+
 def _bounds_violation(runtime_error: str | None) -> bool:
     """libgfortran's ``-fcheck=bounds`` diagnostics all name the bound: a
     subscript ``below lower bound`` or ``above upper bound``, a substring
@@ -98,6 +167,58 @@ def _complex_parts(np: Any, value: Any) -> Any:
     """A complex value as float64 parts: shape ``(..., 2)``, real then imaginary."""
     widened = np.ascontiguousarray(np.asarray(value, dtype=np.complex128))
     return widened.view(np.float64).reshape(*widened.shape, 2)
+
+
+def _stop_status(code: Any) -> int | None:
+    """The process status a translated STOP carries: ``SystemExit(None)`` is
+    0, an integer (or one spelled as digits) is itself. A text stop-code
+    (``stop 'sigmas are undefined'``) is None: gfortran ends a STOP with a
+    message at status 0 and an ERROR STOP with one at status 1, and the
+    translated ``SystemExit`` does not say which it came from."""
+    if code is None:
+        return 0
+    if isinstance(code, bool):
+        return int(code)
+    if isinstance(code, int):
+        return code
+    text = str(code).strip()
+    return int(text) if text.lstrip("-").isdigit() else None
+
+
+def _with_character_facts(table: dict[str, Any]) -> dict[str, Any]:
+    """The signature table with each ``<name>_flat`` adapter's character
+    dummies carrying what the frontend knows about ``<name>``'s.
+
+    The flat adapter's entry is built from the flattening plan's own record
+    of the subprogram, which spells a character dummy as a bare ``str``:
+    no ``path`` (RAMSES's ``output_cool(filename)`` opens the file by that
+    name; drawn as a string, both sides wrote a file named by the draw into
+    the working directory), no ``char_len``, no ``literals``. The facts are
+    the dummy's, not the adapter's, so a same-named character dummy of the
+    adapter takes them from the original's entry where its own says nothing.
+    """
+    facts = ("path", "char_len", "literals")
+    for name, entry in table.items():
+        if not name.endswith("_flat") or not isinstance(entry, dict):
+            continue
+        original = table.get(name[: -len("_flat")])
+        if not isinstance(original, dict):
+            continue
+        known = {
+            str(a.get("name", "")).lower(): a
+            for a in original.get("args") or []
+            if isinstance(a, dict) and a.get("dtype") == "str"
+        }
+        for argument in entry.get("args") or []:
+            if not isinstance(argument, dict) or argument.get("dtype") != "str":
+                continue
+            source = known.get(str(argument.get("name", "")).lower())
+            if source is None:
+                continue
+            for fact in facts:
+                if argument.get(fact) is None and source.get(fact) is not None:
+                    argument[fact] = source[fact]
+    return table
 
 
 def _declined_summary(declined_by: dict[str, int]) -> str:
@@ -118,6 +239,10 @@ def _redrawn_note(totals: dict[str, Any]) -> str:
 
 
 DEFAULT_DIMENSION = 8
+DEFAULT_EXTENT = "default_dim"
+"""The ``dims`` key an operator pins the default dimension under. Left
+unpinned, it sizes every assumed-shape dummy, and is grown for one the way
+a named extent is (``_fit_extents``)."""
 GROWTH_FACTORS = (2, 4, 8, 16, 32, 64)
 """What an unpinned extent is multiplied by while a shape is being fitted.
 
@@ -143,6 +268,21 @@ COMPLEX_DTYPES = frozenset({"complex64", "complex128"})
 both parts are, and an ULP distance is a part's. Draws give both parts the
 argument's range."""
 PROCEDURE_DTYPE = "PROCEDURE"
+WRAPPER_CHARACTER_LEN = 128
+"""The width the f2py wrapper gives every character dummy and result
+(``recast.oracle.f2py.FORTRAN_TYPES["str"]``), because f2py cannot size a
+``len=*`` one. A ``len=*`` dummy is therefore that wide on the reference
+side, and the candidate is handed a string of the same width so that
+``len(which)`` is one number on both sides; a dummy of declared length
+``n`` is ``n`` wide on both, the reference's callee seeing the first ``n``
+of the wrapper's 128 exactly as Fortran's sequence association says."""
+CHARACTER_DRAW_LEN = 8
+"""The longest string a draw makes up on its own, before it is padded to
+the dummy's width. A name or a mode is short; a dummy compared against
+literals draws from those, and the one spelling that matches none."""
+CHARACTER_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+"""Printable, no blanks: a blank inside a drawn string would be read by
+Fortran's padded equality as its end, and one at the end as nothing."""
 
 
 class _NegativeSubscript(IndexError):
@@ -262,6 +402,80 @@ def _file_bytes(path: Any) -> bytes | None:
         return None
 
 
+def _character_width(argument: dict[str, Any]) -> int:
+    """How wide the string handed to a character dummy is.
+
+    A declared constant length is the dummy's own (``character(8)``, NJOY's
+    ``hdate``). Everything else -- ``len=*``, or a length spelled through a
+    parameter the harness does not resolve -- is the wrapper's width, which
+    is what the reference's callee sees for a ``len=*`` dummy.
+    """
+    spec = str(argument.get("char_len") or "").strip()
+    if spec.isdigit() and int(spec) > 0:
+        return min(int(spec), WRAPPER_CHARACTER_LEN)
+    return WRAPPER_CHARACTER_LEN
+
+
+def _draw_character(rng: Any, argument: dict[str, Any]) -> str:
+    """One drawn string for a character dummy, padded to its width.
+
+    From the literals the body compares the dummy against when the frontend
+    found any (``select case (trim(which))``): each of them, and one more
+    that matches none, so the default arm is exercised too. From the
+    alphabet otherwise, one to ``CHARACTER_DRAW_LEN`` characters long.
+    """
+    width = _character_width(argument)
+    literals = [s for s in (argument.get("literals") or ()) if len(s) <= width]
+
+    def made_up() -> str:
+        length = int(rng.integers(1, min(CHARACTER_DRAW_LEN, width) + 1))
+        picks = rng.integers(0, len(CHARACTER_ALPHABET), size=length)
+        return "".join(CHARACTER_ALPHABET[int(i)] for i in picks)
+
+    if literals:
+        choice = int(rng.integers(0, len(literals) + 1))
+        if choice < len(literals):
+            return str(literals[choice]).ljust(width)[:width]
+    drawn = made_up()
+    while drawn in literals:
+        drawn = made_up()
+    return drawn.ljust(width)[:width]
+
+
+def _character_bytes(np: Any, value: Any) -> bytes:
+    """What a side produced for a character value, as bytes without the
+    blank padding Fortran's own equality ignores.
+
+    The reference hands back ``bytes`` (a result) or a rank-0 ``S`` array
+    (an INOUT buffer the wrapper updated in place); the candidate a Python
+    ``str``. NumPy strips a fixed-width string's trailing NULs, and a
+    result the callee never assigned comes back as the wrapper's blanks:
+    neither is a character the source wrote.
+    """
+    if isinstance(value, np.ndarray):
+        value = value.item() if value.ndim == 0 else value.tobytes()
+    if isinstance(value, str):
+        raw = value.encode("latin-1", "replace")
+    elif isinstance(value, (bytes, bytearray, np.bytes_)):
+        raw = bytes(value)
+    else:
+        raw = str(value).encode("latin-1", "replace")
+    return bytes(raw).rstrip(b"\x00").rstrip(b" ")
+
+
+def _compared_characters(np: Any, ours: Any, theirs: Any) -> tuple[Any, Any]:
+    """Both sides' bytes, padded with blanks to one length, as integer
+    arrays: a byte is a point, and a string a byte longer than the other
+    is a mismatch at that byte rather than a shape error."""
+    a = _character_bytes(np, ours)
+    b = _character_bytes(np, theirs)
+    width = max(len(a), len(b), 1)
+    return (
+        np.frombuffer(a.ljust(width), dtype=np.uint8).astype(np.int32),
+        np.frombuffer(b.ljust(width), dtype=np.uint8).astype(np.int32),
+    )
+
+
 def _reference_takes(argument: dict[str, Any]) -> bool:
     """Whether the reference's wrapper takes this OUT array as an argument.
 
@@ -295,6 +509,97 @@ class _CallTimedOut(Exception):
     out-of-bounds subscript below it, and it is answered the same way: draw
     again.
     """
+
+
+# The class the emitted runtime raises where a statement was deferred *in
+# place* (``_f_deferred`` in ``recast.transform.numpy.runtime``: an I/O
+# statement or a system call the rules refused, inside a construct that was
+# otherwise translated). The runtime is inlined into every emitted module, so
+# the class is matched by name rather than imported: the gate judges the
+# module it was handed, not the transform that wrote it.
+DEFERRAL_CLASS = "_FDeferred"
+
+
+def _deferred_only_in_place(candidate: Candidate) -> set[str]:
+    """The subprograms whose every deferred block the transform's block
+    report marks ``in_place`` (the translated construct kept around the
+    refused statement). A report that does not say -- another transform, a
+    block entry without the marker -- names none: the skip stays."""
+    blocks = (candidate.notes or {}).get("blocks")
+    if not isinstance(blocks, list):
+        return set()
+    in_place: set[str] = set()
+    whole: set[str] = set()
+    for entry in blocks:
+        if not isinstance(entry, dict) or entry.get("status") != "agent_queue":
+            continue
+        name = str(entry.get("subprogram") or "")
+        (in_place if entry.get("in_place") is True else whole).add(name)
+    return in_place - whole
+
+
+def _deferral(error: BaseException) -> str | None:
+    """The reason a candidate deferred on this draw, or None for any other raise.
+
+    A translation says "not ported" in exactly two spellings, and both are the
+    queue speaking rather than the translation failing:
+
+    * ``_FDeferred`` -- the in-place deferral, raised by the emitted runtime's
+      ``_f_deferred`` on the path that reaches the refused statement;
+    * ``NotImplementedError`` raised by an ``AGENT_QUEUE`` block -- the
+      whole-block deferral, ``raise NotImplementedError(reason)`` emitted
+      directly under the block's ``AGENT_QUEUE`` marker.
+
+    The second is told apart from any other ``NotImplementedError`` (NumPy's
+    on an unsupported operation, a library's) by the line that raised it: the
+    innermost frame's source line is the emitted ``raise`` and the line above
+    it carries the marker. Anything else -- ``NameError``, ``TypeError``,
+    ``ZeroDivisionError``, a ``NotImplementedError`` from inside a library --
+    is the translation failing on inputs the reference took, and stays a
+    comparison that failed.
+    """
+    if type(error).__name__ == DEFERRAL_CLASS:
+        return str(error)
+    if not isinstance(error, NotImplementedError):
+        return None
+    tb = error.__traceback__
+    if tb is None:
+        return None
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    filename = tb.tb_frame.f_code.co_filename
+    lineno = tb.tb_lineno
+    raised = linecache.getline(filename, lineno).strip()
+    if not raised.startswith("raise NotImplementedError("):
+        return None
+    above = ""
+    for back in range(lineno - 1, 0, -1):
+        above = linecache.getline(filename, back).strip()
+        if above:
+            break
+    if "AGENT_QUEUE" not in above:
+        return None
+    return str(error)
+
+
+_NO_FILE = re.compile(r"READ on unit -?\d+, which is not connected")
+
+
+def _no_file(error: BaseException) -> str | None:
+    """The reason a *drawn* call is not compared when it reads a unit its
+    caller never connected, or None for any other raise.
+
+    A draw is values, not files. The candidate's READ finds no connection;
+    the reference's, compiled by gfortran, reads whatever ``fort.<n>`` its
+    working directory holds -- an unnamed unit is connected there, and a
+    stale one from an earlier WRITE answers with its contents (NJOY's
+    ``moreio`` on a drawn unit 4). Neither side's answer is a function of the
+    draw, so the call is named and not compared, as one that reaches a
+    deferred statement is. A replay's READs are served from the recording
+    (``_serve_recorded_files``) and are judged there, not here."""
+    if isinstance(error, OSError) and _NO_FILE.search(str(error)):
+        return "READ on a unit the draw does not connect (a drawn call has no files)"
+    return None
 
 
 @contextlib.contextmanager
@@ -466,6 +771,40 @@ def callback_for(np: Any, name: str, interface: dict[str, Any]) -> Any:
     return callback
 
 
+def _recorded_procedure(translated_fn: Any, argument: str, recorded: Any) -> Any:
+    """The candidate's translation of the procedure a recording names for a
+    dummy procedure pointer (the recorder writes the association by name):
+    ``None`` for a blank one, a disassociated pointer; a message for a name
+    the candidate's module does not define as a procedure, or for anything
+    that is not a name (``?``, an association the recorder could not name)."""
+    from recast.transform.numpy.vocabulary import pysafe
+
+    if not isinstance(recorded, str):
+        return f"procedure pointer {argument}: recorded as {recorded!r}, not a procedure name"
+    name = recorded.strip().lower()
+    if not name:
+        return None
+    namespace = getattr(translated_fn, "__globals__", None) or {}
+    found = namespace.get(pysafe(name)) if name.isidentifier() else None
+    if not callable(found):
+        return (
+            f"procedure pointer {argument}: the recording names procedure {recorded!r}, "
+            "which the candidate's module does not define"
+        )
+    return found
+
+
+def _recorded_names(sub: dict[str, Any], outs: Sequence[dict[str, Any]]) -> list[str]:
+    """The OUTPUT sections a recorded call is compared on, in the order the
+    candidate returns them: a function's result, then its OUT/INOUT dummies
+    (NJOY's ``rann(idum)`` updates its seed and returns the draw, and the
+    recording carries both); a subroutine's OUT/INOUT dummies."""
+    names = [a["name"] for a in outs]
+    if sub["kind"] == "function":
+        return [sub.get("result") or "result", *names]
+    return names
+
+
 def _returned(translated_out: Any) -> list[Any]:
     """The values a candidate call handed back, as a list: a tuple's items,
     one bare value, or none at all -- a subroutine with no OUT argument
@@ -474,6 +813,14 @@ def _returned(translated_out: Any) -> list[Any]:
     if translated_out is None:
         return []
     return list(translated_out) if isinstance(translated_out, tuple) else [translated_out]
+
+
+def _assumed_shape(arguments: Sequence[dict[str, Any]]) -> int:
+    """How many axes of ``arguments`` declare no extent: an assumed-shape
+    dummy's, drawn at ``default_dim`` because nothing else sizes it."""
+    return sum(
+        1 for argument in arguments for dim in argument.get("dims") or [] if dim.get("ub") is None
+    )
 
 
 def _extent(dim: dict[str, Any], dims: dict[str, int]) -> int:
@@ -842,9 +1189,32 @@ class BitexactVerifier(Verifier):
         # numbers pass through them; the policy on them is ``_award``'s, the
         # naming is every gate's.
         stood_in = dict(verdict.metrics.get("stood_in") or {})
-        if not ungated and not substituted and not stood_in:
+        # A module the reference compiled from a copy with a setter appended
+        # for state only that module can set (``recast.oracle.flat
+        # .module_shim``): the numbers were computed by the original's
+        # procedures, but the closure the reference was built from is not
+        # byte for byte the tree's, and the evidence has to say where.
+        shims = [dict(entry) for entry in (handle.get("reference_shims") or [])]
+        # ... and one whose candidate deferred on the drawn inputs
+        # (``_deferral``): not compared, and named -- the static skip's
+        # run-time counterpart, and no more silent than it.
+        deferred = dict(verdict.metrics.get("deferred") or {})
+        if not ungated and not substituted and not stood_in and not shims and not deferred:
             return verdict
         detail = verdict.detail
+        if deferred:
+            detail += (
+                f"; {len(deferred)} subprogram(s) deferred at run time, not compared: "
+                + ", ".join(f"{name} ({why})" for name, why in sorted(deferred.items()))
+            )
+        if shims:
+            detail += (
+                f"; {len(shims)} module setter(s) appended to a copy of the reference's "
+                "source for state only the module can set: "
+                + ", ".join(
+                    f"{entry['module']}.{entry['variable']} ({entry['setter']})" for entry in shims
+                )
+            )
         if substituted:
             detail += (
                 f"; {len(substituted)} external(s) stood in for by recast's own "
@@ -873,6 +1243,7 @@ class BitexactVerifier(Verifier):
                 **verdict.metrics,
                 **({"ungated": ungated} if ungated else {}),
                 **({"substituted": substituted} if substituted else {}),
+                **({"reference_shims": shims} if shims else {}),
             },
             detail=detail,
         )
@@ -946,8 +1317,18 @@ class BitexactVerifier(Verifier):
                 "inputs from; the transform embeds one for exactly this harness",
             )
 
+        table = _with_character_facts(table)
+
         deferred_subprograms = {entry.split("/", 1)[0] for entry in candidate.deferred}
         if recorded:
+            # A recorded call is the benchmark's own, and the path it takes
+            # is the one to judge: a subprogram deferred only *in place* --
+            # its constructs translated, the refused statement a raise of
+            # ``_FDeferred`` on the path reaching it -- is compared, and a
+            # call that does reach one reports it deferred at run time
+            # (``_deferral``). A block deferred whole is a raise and still
+            # skips its subprogram; on drawn inputs the skip is as it was.
+            deferred_subprograms -= _deferred_only_in_place(candidate)
             # A recording is text and parses as float64 throughout; the
             # signature says which of its inputs are integers.
             self._type_recorded(np, samples, table)
@@ -963,18 +1344,33 @@ class BitexactVerifier(Verifier):
         def not_generable(name: str) -> str | None:
             """Why this harness cannot produce every required input, or None.
 
-            Character arguments have no sampling story yet, beyond the one
-            shape ``drawable_path`` names; a default that tried would fail the
-            whole gate on an init routine's errstring. Explicit config still
-            wins -- and then fails loudly. The reason goes on the verdict by
-            name (numfor's ``print_msg``, a message to stderr): not compared,
-            and not silent about it.
+            A character argument is drawn (``_draw_character``): from the
+            literals the body compares it against where the frontend found
+            any, from a printable alphabet otherwise. The one shape no draw
+            reaches is a path the body opens ``STATUS='OLD'``: the draw
+            would have to be a file that already holds something. The
+            reason goes on the verdict by name: not compared, and not
+            silent about it.
             """
             for a in table[name]["args"]:
                 if a["intent"] == "OUT" or a.get("optional"):
                     continue
-                if a["dtype"] == "str" and not drawable_path(a):
-                    return f"character argument {a['name']}: no generated draw for one"
+                if a["dtype"] == "str" and a.get("path") == "existing":
+                    return (
+                        f"character argument {a['name']}: names a file the body opens "
+                        "STATUS='OLD', which no generated draw can put there"
+                    )
+                if a["dtype"] == "str" and a.get("path") == "built":
+                    # The OPEN's name is made from the dummy (a suffix, a
+                    # prefix): the file lands where neither side can be told
+                    # to look, and a drawn value would leave one named by
+                    # the draw wherever the reference ran.
+                    return (
+                        f"character argument {a['name']}: the body opens a file under a "
+                        "name built from it, which no generated draw can place"
+                    )
+                if a["dtype"] == "str" and a.get("dims"):
+                    return f"character array argument {a['name']}: no generated draw for one"
                 if a["dtype"] == PROCEDURE_DTYPE and not isinstance(a.get("interface"), dict):
                     # A procedure argument the frontend could not resolve an
                     # interface for: nothing here can say what calling it
@@ -1057,12 +1453,36 @@ class BitexactVerifier(Verifier):
                 truth,
                 wrappers,
                 str(handle.get("arg_naming", "lower")),
+                setup_wrappers=dict(handle.get("setup_wrappers") or {}),
+                own_module=str(candidate.unit).rpartition(":")[2].lower(),
+                state_setters=dict(handle.get("state_setters") or {}),
+                np=np,
             )
         except (Exception, SystemExit) as error:  # fail closed
             return self._verdict(candidate, Confidence.FAILED, {}, f"setup call failed: {error}")
+        # The module-state mirror: a storage module the candidate stands in
+        # for holds zeros where the reference's init routine wrote tables.
+        # Copy the reference's values into the stand-ins before drawing, so
+        # both sides compute under one initialisation (see
+        # ``recast.oracle.mirror``). Off only when the operator says so.
+        mirrored: dict[str, list[str]] = {}
+        if truth is not None and config.get("mirror_module_state", True):
+            try:
+                mirrored = self._mirror_state(np, dict(handle.get("module_state") or {}), truth)
+            except (Exception, SystemExit) as error:  # fail closed
+                return self._verdict(
+                    candidate, Confidence.FAILED, {}, f"module-state mirror failed: {error}"
+                )
 
         per_subprogram: dict[str, dict[str, Any]] = {}
         failures: list[str] = []
+        # A subprogram whose candidate raised a deferral on the drawn inputs
+        # (``_deferral``): the run-time counterpart of the static skip above.
+        # Its own blocks may all be mechanical -- the deferred statement is
+        # in a companion it calls -- so ``judged`` could not know; the call
+        # told us. Listed by name on the verdict, and not a failure of the
+        # unit whose other subprograms compared.
+        deferred_at_run: dict[str, str] = {}
         worst_rel = 0.0
         totals: dict[str, Any] = {
             "points": 0,
@@ -1148,8 +1568,14 @@ class BitexactVerifier(Verifier):
                 samples=by_subprogram.get(name) if recorded else None,
                 scratch=None if scratch is None else scratch / name,
                 reference_isolated=handle.get("isolation") == "process",
+                bind_extents=self._extent_binder(
+                    translated, (handle.get("module_extents") or {}).get(name)
+                ),
             )
             per_subprogram[name] = outcome
+            if "deferred" in outcome:
+                deferred_at_run[name] = outcome["deferred"]
+                continue
             if "error" in outcome:
                 failures.append(f"{name}: {outcome['error']}")
                 continue
@@ -1195,6 +1621,21 @@ class BitexactVerifier(Verifier):
                 if name in table
             },
         }
+        # A ``<name>_flat`` adapter the translation carries for a subprogram
+        # the oracle left ungated and did not wrap: the adapter is that
+        # subprogram in another spelling, and an oracle with no reference
+        # for the original -- the plain f2py one, which cannot spell the
+        # type -- has none for the adapter either. Ungated by name, with
+        # the oracle's own reason; not a silence (FATES's
+        # ``get_active_suction_layers_flat`` beside its ungated original).
+        oracle_ungated = dict(handle.get("ungated") or {})
+        for name in table:
+            if not name.endswith("_flat") or name in wrappers or name in declared:
+                continue
+            base = name[: -len("_flat")]
+            if base in oracle_ungated and judged(name):
+                why = oracle_ungated[base]
+                declared[name] = f"flat adapter of {base}, which the oracle left ungated ({why})"
         compared = set(wanted)
         ungated = set(handle.get("ungated") or {}) | set(declared)
         uncovered = sorted(
@@ -1219,6 +1660,7 @@ class BitexactVerifier(Verifier):
             "shaped": sorted(name for name, out in per_subprogram.items() if out.get("shaped")),
             "max_rel": worst_rel,
             **({"ungated": declared} if declared else {}),
+            **({"deferred": deferred_at_run} if deferred_at_run else {}),
             **totals,
             **self._devices(translated, handle),
         }
@@ -1268,6 +1710,26 @@ class BitexactVerifier(Verifier):
         stood_in = self._stood_in(candidate, handle, per_subprogram)
         if stood_in:
             metrics["stood_in"] = stood_in
+        if mirrored:
+            metrics["mirrored"] = mirrored
+        # The dummies compared as INOUT on no declaration's word: the
+        # assumption the verdict rests on, named beside its numbers.
+        assumed_inout = {
+            name: out["assumed_inout"]
+            for name, out in per_subprogram.items()
+            if out.get("assumed_inout")
+        }
+        if assumed_inout:
+            metrics["assumed_inout"] = assumed_inout
+        # The subprograms whose every draw ended in a stop on both sides:
+        # compared on that, and the reader is told so beside the points.
+        stopped_together = {
+            name: out["stopped_together"]
+            for name, out in per_subprogram.items()
+            if out.get("stopped_together")
+        }
+        if stopped_together:
+            metrics["stopped_together"] = stopped_together
         # What a gate needs to come back to the comparison: the loaded
         # candidate, the table, the recorded samples, the staged files.
         context = {
@@ -1282,7 +1744,18 @@ class BitexactVerifier(Verifier):
             "dims": dims,
             "ranges": ranges,
         }
-        return self._award(candidate, totals, per_subprogram, metrics, config, context=context)
+        verdict = self._award(candidate, totals, per_subprogram, metrics, config, context=context)
+        if assumed_inout:
+            named = "; ".join(
+                f"{name}: {', '.join(dummies)}" for name, dummies in sorted(assumed_inout.items())
+            )
+            verdict.detail += f" (dummies declared without INTENT, compared as INOUT: {named})"
+        if stopped_together:
+            named = ", ".join(
+                f"{name} ({count} draw(s))" for name, count in sorted(stopped_together.items())
+            )
+            verdict.detail += f" (stopped on both sides on every draw, with one status: {named})"
+        return verdict
 
     def _award(
         self,
@@ -1429,13 +1902,53 @@ class BitexactVerifier(Verifier):
         truth: Any,
         wrappers: dict[str, str],
         arg_naming: str = "lower",
+        setup_wrappers: dict[str, str] | None = None,
+        own_module: str = "",
+        state_setters: dict[str, str] | None = None,
+        np: Any = None,
     ) -> None:
+        """Call every ``setup`` routine on both sides.
+
+        An entry naming a ``module`` other than the unit's own is an init
+        routine of a sibling (RRTMG's ``rrtmg_lw_ini`` filling the tables
+        ``setcoef`` reads): the reference calls it through the wrapper the
+        oracle built for it (``setup_wrappers``), and the candidate calls
+        it only if its translation carries the routine -- otherwise the
+        routine's effect reaches the candidate through the module-state
+        mirror that runs next. A reference that offers no wrapper for a
+        routine it was asked to call is a failure, not a skipped step.
+
+        An entry with ``state`` pins module variables to values -- a
+        namelist scalar the run would have read (``{"module":
+        "hydro_parameters", "state": {"gamma": 1.4}}``): the reference
+        takes each through the setter the oracle wrote (``state_setters``),
+        and the candidate's module object (its translation or its stand-in)
+        takes it by name, in place for an array. A pin the reference
+        offers no setter for is a failure.
+        """
         from recast.transform.numpy.vocabulary import pysafe
 
         spell = pysafe if arg_naming == "pysafe" else _f2py_name
         for call in setup:
+            if call.get("state") is not None and not call.get("subprogram"):
+                BitexactVerifier._pin_state(call, translated, truth, state_setters or {}, np)
+                continue
             name = call["subprogram"]
             inputs = call.get("inputs", {})
+            module = str(call.get("module") or "").lower()
+            if module and module != own_module:
+                if hasattr(translated, pysafe(name)):
+                    getattr(translated, pysafe(name))(**{pysafe(k): v for k, v in inputs.items()})
+                if truth is None:
+                    continue
+                wrapper = (setup_wrappers or {}).get(f"{module}.{name}")
+                if wrapper is None:
+                    raise RuntimeError(
+                        f"setup names {module}.{name}, and the reference offers no wrapper "
+                        "for it (the oracle stage needs the same `setup` list)"
+                    )
+                getattr(truth, wrapper)(**{spell(k): v for k, v in inputs.items()})
+                continue
             getattr(translated, pysafe(name))(**{pysafe(k): v for k, v in inputs.items()})
             if truth is None:
                 # A replayed reference has no state to set: whatever the
@@ -1450,6 +1963,103 @@ class BitexactVerifier(Verifier):
             getattr(truth, wrappers.get(name, f"w_{name}"))(
                 **{spell(k): v for k, v in inputs.items()}
             )
+
+    @staticmethod
+    def _pin_state(
+        call: dict[str, Any],
+        translated: Any,
+        truth: Any,
+        state_setters: dict[str, str],
+        np: Any,
+    ) -> None:
+        """Set every variable of one ``state`` entry on both sides."""
+        module = str(call.get("module") or "").lower()
+        if not module:
+            raise RuntimeError("a setup entry's `state` needs a `module`")
+        holder = sys.modules.get(f"{module}_numpy")
+        if holder is None:
+            holder = getattr(translated, f"_{module}", None)
+        from recast.transform.numpy.vocabulary import pysafe
+
+        for variable, value in dict(call["state"]).items():
+            variable = str(variable).lower()
+            if truth is not None:
+                setter = state_setters.get(f"{module}.{variable}")
+                if setter is None:
+                    raise RuntimeError(
+                        f"setup pins {module}.{variable}, and the reference offers no setter "
+                        "for it (the oracle stage needs the same `setup` list)"
+                    )
+                getattr(truth, setter)(np.asarray(value) if np is not None else value)
+            if holder is None:
+                raise RuntimeError(
+                    f"setup pins {module}.{variable}, and the candidate imports no module "
+                    f"{module}_numpy to set it on"
+                )
+            # The candidate spells the variable the way the emitted file
+            # does (a Fortran ``math`` is ``math_`` beside the import).
+            spelled = pysafe(variable)
+            target = _module_storage(holder, spelled)
+            if np is not None and isinstance(target, np.ndarray):
+                target[...] = np.asarray(value).reshape(target.shape, order="F")
+            elif np is not None and isinstance(target, np.generic):
+                setattr(holder, spelled, type(target)(value))
+            else:
+                setattr(holder, spelled, value)
+
+    @staticmethod
+    def _mirror_state(
+        np: Any, module_state: dict[str, dict[str, str]], truth: Any
+    ) -> dict[str, list[str]]:
+        """Copy the reference's storage into the candidate's stand-ins.
+
+        ``module_state`` is the oracle's ``{module: {variable: getter}}``.
+        The stand-in is the ``<module>_numpy`` the candidate imported; a
+        module the candidate never imported has nothing to fill. Arrays are
+        copied *in place*, so EQUIVALENCE views over one buffer stay
+        shared; scalars are rebound in the stand-in's dtype. A shape the two
+        sides do not agree on is a failure: the stand-in's buffer and the
+        reference's declaration came from the same source, and a
+        disagreement means one of them is not what it claims.
+        """
+        from recast.transform.numpy.vocabulary import pysafe
+
+        copied: dict[str, list[str]] = {}
+        for module, getters in sorted(module_state.items()):
+            standin = sys.modules.get(f"{module}_numpy")
+            if standin is None:
+                continue
+            for variable, getter in sorted(getters.items()):
+                # Under the spelling the emitted file gives the variable:
+                # NJOY's endf exports an integer called ``math``, which the
+                # translation holds as ``math_`` beside the ``math`` module
+                # it imports -- looked up under its Fortran name, the
+                # import was what got rebound to the reference's zero.
+                target = _module_storage(standin, pysafe(variable))
+                if target is None:
+                    continue  # not carried on this side; the refusal names it
+                value = np.asarray(getattr(truth, getter)())
+                if isinstance(target, np.ndarray):
+                    if target.shape != value.shape:
+                        raise RuntimeError(
+                            f"{module}.{variable}: the stand-in holds shape {target.shape} and "
+                            f"the reference returned {value.shape}"
+                        )
+                    target[...] = value.astype(target.dtype, copy=False)
+                else:
+                    if value.shape != ():
+                        raise RuntimeError(
+                            f"{module}.{variable}: the stand-in holds a scalar and the "
+                            f"reference returned shape {value.shape}"
+                        )
+                    scalar_type = type(target) if isinstance(target, np.generic) else None
+                    setattr(
+                        standin,
+                        pysafe(variable),
+                        scalar_type(value.item()) if scalar_type else value.item(),
+                    )
+                copied.setdefault(module, []).append(variable)
+        return copied
 
     # -- one subprogram -------------------------------------------------------
 
@@ -1477,6 +2087,7 @@ class BitexactVerifier(Verifier):
         fitted: dict[str, int] | None = None,
         scratch: Path | None = None,
         reference_isolated: bool = False,
+        bind_extents: Callable[[dict[str, int]], str | None] | None = None,
     ) -> dict[str, Any]:
         """Compare one subprogram over ``trials`` draws.
 
@@ -1491,22 +2102,26 @@ class BitexactVerifier(Verifier):
         if convention not in {"f2py", "emitted", "recorded"}:
             return {"error": f"oracle declares unsupported return convention {convention!r}"}
 
+        # Over the arguments the comparison passes: an optional one is
+        # dropped from both calls (see ``outs_required`` below), so its
+        # dtype is nobody's to draw or compare -- WW3's extcde takes an
+        # optional message and file name beside the exit code it is judged on.
         declared_dtypes = [
             (f"argument {a.get('name', '<unnamed>')!r}", a.get("dtype"))
             for a in sub["args"]
-            if a.get("dtype") != PROCEDURE_DTYPE and not drawable_path(a)
+            if a.get("dtype") != PROCEDURE_DTYPE and not drawable_path(a) and not a.get("optional")
         ]
         if sub["kind"] == "function":
             declared_dtypes.append(("function result", sub.get("result_dtype")))
         unsupported = [
             f"{place}={dtype!r}"
             for place, dtype in declared_dtypes
-            if not isinstance(dtype, str)
-            or (dtype not in SUPPORTED_DTYPES and not (dtype == "str" and convention == "recorded"))
+            if not isinstance(dtype, str) or (dtype not in SUPPORTED_DTYPES and dtype != "str")
         ]
-        # A character scalar (``phase = 'sun'``) is not sampled, but a
-        # recording carries the value the run passed, and it is replayed
-        # as it was written; no cast, no comparison, an input only.
+        # A character scalar is drawn at its declared width (see
+        # ``_draw_character``) and compared as bytes under Fortran's own
+        # blank-padded equality; a recording carries the value the run
+        # passed, replayed as it was written.
         if unsupported:
             return {
                 "error": "unsupported declared dtype(s) "
@@ -1538,19 +2153,25 @@ class BitexactVerifier(Verifier):
         # is how the corpus's ``secant`` declares its iteration cap, states no
         # intent and cost that subprogram its comparison over an argument no
         # call made.
-        unknown_intents = [a["name"] for a in required if a["intent"] == "UNKNOWN"]
-        if unknown_intents:
-            return {
-                "error": "argument(s) "
-                f"{', '.join(unknown_intents)} have UNKNOWN intent; this verifier cannot "
-                "know whether their post-call values are outputs"
-            }
-        if sub["kind"] == "function" and outs_required:
+        # A dummy declared without INTENT may be read and written: Fortran's
+        # own reading is ``inout``, which is how the f2py wrapper spells it.
+        # It is compared that way -- drawn, passed, and its post-call value
+        # read back on both sides -- rather than refused, which told the
+        # reader nothing about the subprogram at all. An array's post-call
+        # value is the storage each side was handed. A scalar's is not
+        # observable on the candidate side (the translation hands back its
+        # declared outputs only), so a scalar the reference *changed* is
+        # named as such and the comparison stops there; one it left alone
+        # was an input, and the verdict says which dummies were assumed
+        # (``assumed_inout`` on the outcome).
+        assumed = [a for a in required if a["intent"] == "UNKNOWN" and samples is None]
+        if sub["kind"] == "function" and outs_required and samples is None:
             # Required ones only, for the reason the comment above gives: an
             # optional dummy is dropped from both calls, so a function with
             # an optional intent(out) argument -- ``newunit(unit)``, whose
             # argument exists for callers that want the number twice -- has
             # no side effect to pair with its result on the call being made.
+            # A recorded sample pairs them by name (``_recorded_names``).
             names = ", ".join(a["name"] for a in outs_required)
             return {
                 "error": f"function {name!r} declares OUT/INOUT dummy argument(s) "
@@ -1609,6 +2230,11 @@ class BitexactVerifier(Verifier):
         dominant_points = 0
         max_rel = 0.0
         redrawn = 0
+        timed_out = 0
+        # Draws both sides ended with a stop of one status: declined as
+        # draws, but an observation of the subprogram all the same, and the
+        # whole of it for a routine that stops on every draw.
+        agreed_stops = 0
         # Why each declined draw was declined, by kind, so the verdict can say.
         declined_by: dict[str, int] = {}
         # Trials that were compared only after a shape refusal moved the free
@@ -1622,8 +2248,16 @@ class BitexactVerifier(Verifier):
         # function of the order it goes with, and one drawn independently of
         # that order is a subscript past the end rather than a comparison.
         # An extent this harness already grew is pinned, and is in ``dims``
-        # rather than here.
-        free_extents = sorted(dimension_names - {str(k).lower() for k in dims})
+        # rather than here. An assumed-shape dummy declares no extent at all
+        # and is drawn at ``default_dim``, which is this harness's choice as
+        # much as any named extent is: where one is among the dummies and
+        # the operator has not pinned the default, the default is free too
+        # (CISM's coicsr fills ``iwk(1:n+1)`` through one, and at the
+        # default beside a pinned ``n`` every draw was past the end).
+        free_extents = sorted(
+            (dimension_names | ({DEFAULT_EXTENT} if _assumed_shape(sub["args"]) else set()))
+            - {str(k).lower() for k in dims}
+        )
         # Whether a shape refusal is still answered by growing the extents.
         # Off once a growth has been fitted, once a search has found none --
         # a second search over the same shapes would find the same nothing --
@@ -1678,11 +2312,39 @@ class BitexactVerifier(Verifier):
                     truth_paths = {
                         a["name"]: str(trial_root / "r" / a["name"]) for a in path_arguments
                     }
+                served: list[Any] = []
                 if samples is not None:
                     bound = self._recorded_inputs(np, required, round_item)
                     if isinstance(bound, str):
                         return {"error": bound}
+                    for argument in required:
+                        # a dummy procedure pointer, recorded as the name of
+                        # its target: the candidate's own translation of it
+                        if argument.get("dtype") == PROCEDURE_DTYPE and argument["name"] in bound:
+                            target = _recorded_procedure(
+                                translated_fn, argument["name"], bound[argument["name"]]
+                            )
+                            if isinstance(target, str):
+                                return {"error": target}
+                            bound[argument["name"]] = target
                     inputs = bound
+                    # Module state the recorder wrote (``<module>__<var>``):
+                    # set on the candidate before the call, so a kernel over
+                    # a table an init routine filled replays on the run's
+                    # table rather than on the declaration's zeros.
+                    pinned = self._apply_recorded_state(
+                        np, translated_fn, round_item.get("inputs") or {}, required, unit_uid
+                    )
+                    if isinstance(pinned, str):
+                        return {"error": pinned}
+                    # What the call read from its connected units, served to
+                    # the candidate's READs (the recorded-file rule).
+                    serving = self._serve_recorded_files(
+                        translated_fn, round_item.get("records") or {}
+                    )
+                    if isinstance(serving, str):
+                        return {"error": serving}
+                    served = serving
                 else:
                     drawn = self._generated_inputs(
                         np,
@@ -1705,11 +2367,7 @@ class BitexactVerifier(Verifier):
                     if not isinstance(recorded_outputs, dict):
                         source = round_item.get("source", "sample")
                         return {"error": f"{source} has no OUTPUT mapping"}
-                    required_output_names = (
-                        [sub.get("result") or "result"]
-                        if sub["kind"] == "function"
-                        else [a["name"] for a in outs_required]
-                    )
+                    required_output_names = _recorded_names(sub, outs_required)
                     missing_outputs = [
                         output
                         for output in required_output_names
@@ -1722,6 +2380,7 @@ class BitexactVerifier(Verifier):
                         }
 
                 shaped = False
+                as_drawn = inputs
                 if profile is not None and samples is None:
                     # The project's profile shapes *generated* inputs only. A
                     # recording's inputs are already in the domain by
@@ -1734,6 +2393,10 @@ class BitexactVerifier(Verifier):
                     if shaped:
                         shaped_trials += 1
                 site = _profile_site(unit_uid, name, round_index)
+                # What an assumed-INOUT dummy held before either side ran:
+                # the candidate updates the very object it is handed, so
+                # the pre-call value has to be kept apart from it.
+                assumed_prior = {a["name"]: _copy_input(inputs[a["name"]]) for a in assumed}
 
                 # Keyword calls on both sides: f2py reorders inferred-dimension
                 # scalars into trailing keywords, so positional order is not a
@@ -1743,6 +2406,48 @@ class BitexactVerifier(Verifier):
                     for a in required
                     if a["intent"] != "OUT" or (a.get("buffer") and a["name"] in inputs)
                 }
+                if samples is not None:
+                    # An optional dummy the recorded call passed (the
+                    # recorder writes it under present()) is handed to the
+                    # candidate: an IN or INOUT one by keyword with its
+                    # recorded value, an OUT one through the translation's
+                    # ``want_<name>`` sentinel. One it left absent stays
+                    # absent. The call is replayed as it was made.
+                    passed = round_item.get("inputs") or {}
+                    written = recorded_outputs or {}
+                    for a in sub["args"]:
+                        key = str(a["name"]).lower()
+                        if not a.get("optional"):
+                            continue
+                        if a["intent"] == "OUT":
+                            if key in written:
+                                translated_kwargs[f"want_{a['name']}"] = True
+                        elif a["intent"] in ("IN", "INOUT") and key in passed:
+                            value = passed[key]
+                            translated_kwargs[pysafe(a["name"])] = (
+                                np.copy(value) if isinstance(value, np.ndarray) else value
+                            )
+                    # An internal procedure's host variables are trailing
+                    # parameters of the translation; the wrapper wrote the
+                    # ones the body reads under their own names. One the
+                    # recording lacks is not invented.
+                    host_unbound = []
+                    for host_var in sub.get("host_vars") or ():
+                        key = str(host_var).lower()
+                        if key not in passed:
+                            host_unbound.append(str(host_var))
+                            continue
+                        value = passed[key]
+                        translated_kwargs[pysafe(key)] = (
+                            np.copy(value) if isinstance(value, np.ndarray) else value
+                        )
+                    if host_unbound:
+                        source = round_item.get("source", "sample")
+                        return {
+                            "error": f"{source} records no value for host variable(s) "
+                            f"{', '.join(host_unbound)} of internal procedure {name}; "
+                            "a replay does not invent one"
+                        }
                 # How the reference spells an argument is the reference's business,
                 # and it declares which on its handle. f2py lowercases every dummy
                 # name, because Fortran is case-insensitive and the source's
@@ -1793,19 +2498,57 @@ class BitexactVerifier(Verifier):
                     # accepts -- not a draw to make again.
                     try:
                         truth_out = truth_fn(**truth_kwargs)
+                    except ReferenceAborted as error:
+                        # The source's own ERROR STOP, on a draw the profile
+                        # shaped in part. A profile shapes the inputs it
+                        # names and hands the rest back as drawn, so the
+                        # stop is either the profile's edit (the profile
+                        # asserting the source takes a negative input it
+                        # does not) or a drawn input the profile never
+                        # touched (CVMix's kpp kernel stopping on a drawn
+                        # switch while the profile shaped the column). The
+                        # draw as drawn tells the two apart: a source that
+                        # takes it stopped on the edit, and the profile is
+                        # told so by name; one that stops on it too refuses
+                        # something the profile did not shape, and the draw
+                        # is declined and drawn again as an unshaped one
+                        # would be -- never a fatal error that takes every
+                        # other unit's verdict with it.
+                        if self._reference_takes_as_drawn(
+                            np, truth_fn, as_drawn, handed, spell, convention, truth_paths
+                        ):
+                            raise InputProfileError(
+                                f"{site} returned inputs the reference does not take: "
+                                f"{type(error).__name__}: {error}"
+                            ) from error
+                        declined = f"reference aborted: {error}"
+                        why = (
+                            "reference subscript out of bounds"
+                            if _bounds_violation(error.runtime_error)
+                            else "reference error stop"
+                        )
+                        declined_by[why] = declined_by.get(why, 0) + 1
+                        redrawn += 1
+                        continue
                     except Exception as error:
                         raise InputProfileError(
                             f"{site} returned inputs the reference does not take: "
                             f"{type(error).__name__}: {error}"
                         ) from error
+                    if bind_extents is not None and (unbound := bind_extents(trial_dims)):
+                        return {"error": unbound}
                     try:
                         translated_out = translated_fn(**translated_kwargs)
                     except (Exception, SystemExit) as error:
+                        if (deferral := _deferral(error) or _no_file(error)) is not None:
+                            return {"deferred": deferral}
                         return {
                             "error": "candidate raised on shaped inputs the reference took: "
                             f"{type(error).__name__}: {error}"
                         }
                 else:
+                    if bind_extents is not None and (unbound := bind_extents(trial_dims)):
+                        return {"error": unbound}
                     try:
                         # A generated draw is bounded (``call_seconds``): a
                         # value the source's own loop never leaves is drawn
@@ -1822,6 +2565,17 @@ class BitexactVerifier(Verifier):
                         # either, so it is not called on this one.
                         declined = f"candidate {error}"
                         redrawn += 1
+                        timed_out += 1
+                        if timed_out > len(rounds):
+                            # Declines already outnumber the trials, which is
+                            # the refusal below whatever the rest do; each
+                            # further one would wait out the whole bound.
+                            return {
+                                "error": f"{timed_out} draw(s) did not return within "
+                                f"{call_seconds:g}s, more than the {len(rounds)} trial(s) "
+                                "asked for. Narrow the draw with `ranges`, or pin `dims`, "
+                                "to values the subprogram takes"
+                            }
                         continue
                     except (SystemExit, IndexError) as error:
                         if (
@@ -1854,6 +2608,35 @@ class BitexactVerifier(Verifier):
                                 continue
                             except Exception:  # noqa: S110 - did not abort: the candidate's refusal stands
                                 pass
+                        if (
+                            isinstance(error, SystemExit)
+                            and reference_isolated
+                            and truth_fn is not None
+                            and samples is None
+                        ):
+                            # A translated ERROR STOP, with the reference in
+                            # its own process: it is asked the same draw. Its
+                            # answer is an observation of the subprogram. A
+                            # stop on both sides, with one status, is what
+                            # the source does on that draw -- and for a
+                            # routine whose every draw ends that way (QE's
+                            # ``errore``, NJOY's ``error``) it is the whole
+                            # of what there is to compare. A reference that
+                            # answered where the candidate stopped is a
+                            # translation stopping where the source does not,
+                            # and says so. A reference that declined the draw
+                            # some other way leaves the candidate's refusal
+                            # standing, below.
+                            stopped = self._reference_stopped_too(truth_fn, truth_kwargs, error)
+                            if isinstance(stopped, dict):
+                                return stopped
+                            if stopped:
+                                agreed_stops += 1
+                                declined = f"both sides stopped: {error}"
+                                why = "error stop on both sides"
+                                declined_by[why] = declined_by.get(why, 0) + 1
+                                redrawn += 1
+                                continue
                         # Not a comparison that failed -- a draw the subprogram
                         # does not take. ``SystemExit`` is a translated ERROR
                         # STOP: the source itself saying these arguments are not
@@ -1940,7 +2723,24 @@ class BitexactVerifier(Verifier):
                         redrawn += 1
                         continue
                     except Exception as error:
+                        deferral = _deferral(error) or (
+                            _no_file(error) if samples is None else None
+                        )
+                        if deferral is not None:
+                            # The queue speaking, not the translation failing:
+                            # the path this draw takes reaches a statement the
+                            # transform deferred (in place, or as its whole
+                            # block -- possibly in a bundled companion the
+                            # subprogram calls into). The subprogram is
+                            # reported deferred by name, the way one whose own
+                            # blocks are on the queue is skipped statically;
+                            # it is neither compared nor a failure.
+                            return {"deferred": deferral}
                         return {"error": f"candidate raised: {type(error).__name__}: {error}"}
+                    if samples is not None and (unread := self._served_left(served)):
+                        # The run read records the candidate did not: it took
+                        # another path through the file than the source.
+                        return {"error": unread}
                     if samples is not None:
                         # Nothing to call: the reference already ran, in
                         # production, and what it produced is the recording.
@@ -1987,13 +2787,29 @@ class BitexactVerifier(Verifier):
                 output_dtypes = (
                     {sub.get("result") or "result": sub.get("result_dtype")}
                     if sub["kind"] == "function"
-                    else {a["name"]: a.get("dtype") for a in outs_all}
+                    else {}
                 )
+                if sub["kind"] != "function" or convention == "recorded":
+                    output_dtypes.update({a["name"]: a.get("dtype") for a in outs_all})
                 # An INOUT argument is a state the kernel updated in place, so
                 # the value it updated is the one the inputs still hold (#84).
-                updated_in_place = {
-                    a["name"] for a in outs_all if str(a.get("intent", "")).upper() == "INOUT"
+                priors = {
+                    a["name"]: inputs.get(a["name"])
+                    for a in outs_all
+                    if str(a.get("intent", "")).upper() == "INOUT"
                 }
+                if assumed:
+                    extra = self._assumed_outputs(
+                        np, assumed, inputs, assumed_prior, truth_kwargs, spell, convention
+                    )
+                    if isinstance(extra, str):
+                        return {"error": extra}
+                    pairs = [*pairs, *extra]
+                    output_dtypes = {
+                        **output_dtypes,
+                        **{a["name"]: a.get("dtype") for a in assumed if a.get("dims")},
+                    }
+                    priors.update({a["name"]: assumed_prior[a["name"]] for a in assumed})
                 if path_arguments:
                     produced = self._file_outputs(np, path_arguments, drawn_paths, truth_paths)
                     if isinstance(produced, str):
@@ -2003,8 +2819,63 @@ class BitexactVerifier(Verifier):
                         **output_dtypes,
                         **{label: "int32" for label, _ours, _theirs in produced},
                     }
+                if samples is not None:
+                    # Module state the call wrote (the wrapper's ``<module>__<variable>``
+                    # OUTPUT) is an output of the call: compared with what the
+                    # candidate's module holds after its own call, from the recorded
+                    # pre-call state where there is one (unwritten elements are the run's).
+                    held = self._recorded_state_outputs(
+                        np, translated_fn, recorded_outputs or {}, sub, unit_uid
+                    )
+                    if isinstance(held, str):
+                        return {"error": held}
+                    pairs = [*pairs, *[(label, ours, theirs) for label, ours, theirs, _ in held]]
+                    output_dtypes = {
+                        **output_dtypes,
+                        **{label: dtype for label, _ours, _theirs, dtype in held},
+                    }
+                    recorded_inputs = round_item.get("inputs") or {}
+                    for label, _ours, _theirs, _dtype in held:
+                        prior = recorded_inputs.get(label, recorded_inputs.get(label.upper()))
+                        if prior is not None:
+                            priors[label] = np.asarray(prior).reshape(-1, order="F")
                 for label, ours, theirs in pairs:
                     declared_dtype = output_dtypes.get(label)
+                    if declared_dtype == PROCEDURE_DTYPE and samples is not None:
+                        # The association a procedure pointer is left with:
+                        # one point, held when the candidate returned its
+                        # translation of the procedure the run named.
+                        target = _recorded_procedure(translated_fn, label, theirs)
+                        if isinstance(target, str):
+                            return {"error": target}
+                        agreed = int(ours is target)
+                        staged.append(
+                            {
+                                "points": 1,
+                                "bit_exact": agreed,
+                                "integer_points": 1,
+                                "integer_mismatch": 1 - agreed,
+                            }
+                        )
+                        continue
+                    if declared_dtype == "str":
+                        # A character value is compared as bytes, under
+                        # Fortran's own equality: trailing blanks are
+                        # nothing, and every other byte is a point held
+                        # exactly (a character result, an INOUT name).
+                        shaped_ours, shaped_theirs = _compared_characters(np, ours, theirs)
+                        exact = shaped_ours == shaped_theirs
+                        compared = int(exact.size)
+                        agreed = int(np.count_nonzero(exact))
+                        staged.append(
+                            {
+                                "points": compared,
+                                "bit_exact": agreed,
+                                "integer_points": compared,
+                                "integer_mismatch": compared - agreed,
+                            }
+                        )
+                        continue
                     if declared_dtype in {"int32", "int64"}:
                         shaped_ours = self._integer_output(
                             np, ours, declared_dtype, label=label, side="candidate"
@@ -2053,7 +2924,7 @@ class BitexactVerifier(Verifier):
                         return {
                             "error": f"{label}: shape {shaped_ours.shape} vs {shaped_theirs.shape}"
                         }
-                    prior = inputs.get(label) if label in updated_in_place else None
+                    prior = priors.get(label)
                     weighed, cancelled = self._weighed(
                         np, shaped_theirs, prior, fill_values, COLLAPSE_AT
                     )
@@ -2162,6 +3033,29 @@ class BitexactVerifier(Verifier):
                     max_rel = max(max_rel, measured.get("max_rel", 0.0))
                 break
             else:
+                if agreed_stops and agreed_stops == redrawn:
+                    # Every draw ended in a stop on both sides, with one
+                    # status each time: a routine whose job is to stop
+                    # (an error handler), compared on the one thing it
+                    # does. A point per draw, each one held exactly; the
+                    # verdict names the subprogram as compared this way.
+                    stopped_outcome: dict[str, Any] = {
+                        "points": agreed_stops,
+                        "bit_exact": agreed_stops,
+                        "max_ulp": 0,
+                        "max_rel": 0.0,
+                        "nan_mismatch": 0,
+                        "integer_points": agreed_stops,
+                        "integer_mismatch": 0,
+                        "redrawn": 0,
+                        "declined": {},
+                        "reshaped": reshaped,
+                        "shaped": shaped_trials,
+                        "stopped_together": agreed_stops,
+                    }
+                    if assumed:
+                        stopped_outcome["assumed_inout"] = [a["name"] for a in assumed]
+                    return stopped_outcome
                 # Every attempt declined: say what kinds, then the last
                 # reason in full -- the kinds are what a profile answers.
                 kinds = _declined_summary(declined_by)
@@ -2210,6 +3104,10 @@ class BitexactVerifier(Verifier):
             "reshaped": reshaped,
             "shaped": shaped_trials,
         }
+        if assumed:
+            # Which dummies were compared as INOUT because their declaration
+            # said nothing: a reader is owed the assumption the points rest on.
+            outcome["assumed_inout"] = [a["name"] for a in assumed]
         if fitted:
             # What was compared, at extents this harness chose: a reader who
             # is told the points were bit-exact is owed the shape they were
@@ -2220,6 +3118,15 @@ class BitexactVerifier(Verifier):
             outcome["dominant_points"] = dominant_points
         if samples is not None:
             outcome["per_sample"] = per_sample
+            if points == 0 and integer_points == 0:
+                # Every recorded call replayed and none carried an output: a
+                # subroutine whose product is module state the recording does
+                # not hold (an init or finalize routine). Said by name, so a
+                # replay that ran is not read as one that was compared.
+                outcome["no_output"] = (
+                    f"{len(samples)} recorded call(s) replayed; the recording carries no "
+                    "output of them to compare (the subroutine writes module state only)"
+                )
         return outcome
 
     def _fit_extents(
@@ -2318,6 +3225,8 @@ class BitexactVerifier(Verifier):
                 for dim in argument.get("dims") or []
                 if extent in re.findall(r"[a-z_]\w*", str(dim.get("ub") or "").lower())
             )
+            # The default sizes every assumed-shape axis.
+            + (_assumed_shape(required) if extent == DEFAULT_EXTENT else 0)
             for extent in free_extents
         }
         groups = [[extent] for extent in sorted(free_extents, key=lambda e: (sized[e], e))]
@@ -2484,6 +3393,377 @@ class BitexactVerifier(Verifier):
         return cast
 
     @staticmethod
+    def _apply_recorded_state(
+        np: Any,
+        translated_fn: Any,
+        recorded: dict[str, Any],
+        required: list[dict[str, Any]],
+        unit_uid: str = "",
+    ) -> str | None:
+        """Set every recorded ``<module>__<variable>`` on the candidate.
+
+        The recorder spells module state the way the flat adapters do; the
+        holder is the candidate's own module for its own state and the
+        ``<module>_numpy`` stand-in (imported by the candidate, or beside
+        it in ``sys.modules``) for another module's. A recorded variable
+        with nowhere to go is a refusal: the reference computed with it,
+        and a replay that silently left the default would compare a
+        different computation.
+        """
+        from recast.transform.numpy.vocabulary import pysafe
+
+        arguments = {str(a["name"]).lower() for a in required}
+        own = sys.modules.get(getattr(translated_fn, "__module__", "") or "")
+        own_name = str(unit_uid).rpartition(":")[2].lower()
+        # An array of a derived type, element by element: ``<module>__<var>
+        # __<i>__<component>`` (RAMSES ``active(l)%igrid``, one ragged
+        # pointer per level). The variable is bound to a fresh list of the
+        # holder's records carrying exactly the recorded components.
+        elements: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
+        for key, value in recorded.items():
+            match = re.fullmatch(r"(\w+?)__(\w+?)__(\d+)__(\w+)", str(key))
+            if match and str(key).lower() not in arguments:
+                module, variable, index, component = match.groups()
+                slot = elements.setdefault((module.lower(), variable.lower()), {})
+                slot.setdefault(int(index), {})[pysafe(component.lower())] = value
+        # An array component recorded at the one element the body reads
+        # (``<c>__at = i,j`` beside the value): built around it, NaN
+        # elsewhere, so a read anywhere else shows in the outputs.
+        for by_index in elements.values():
+            for fields in by_index.values():
+                for name in [n for n in fields if n.endswith("__at")]:
+                    at = [int(k) for k in str(np.asarray(fields.pop(name)).item()).split(",")]
+                    base = name.removesuffix("__at")
+                    if base not in fields:
+                        return f"the recording places {base} at {at} and carries no value there"
+                    value = np.asarray(fields[base]).reshape(-1)
+                    around = np.full(at, np.nan, dtype=value.dtype, order="F")
+                    around[tuple(k - 1 for k in at)] = value[0]
+                    fields[base] = around
+        for (module, variable), by_index in sorted(elements.items()):
+            owner: Any = (
+                own
+                if own is not None
+                and module in (own_name, own.__name__.lower().removesuffix("_numpy"))
+                else sys.modules.get(f"{module}_numpy")
+            )
+            # The flat adapters' ``_Record``, or a module translation's
+            # attribute container ``_new_derived`` (Duo's ``spinrot(:)``,
+            # whose elements the body reads component by component).
+            record_type = None
+            for spelled in ("_Record", "_new_derived"):
+                record_type = getattr(owner, spelled, None) if owner is not None else None
+                if record_type is not None:
+                    break
+            if record_type is None or not hasattr(owner, pysafe(variable)):
+                return (
+                    f"the recording carries {module}.{variable} element by element, and the "
+                    "candidate holds no array of records to bind it to"
+                )
+            bound = []
+            for index in range(1, max(by_index) + 1):
+                fields = {
+                    name: np.array(value, copy=True)
+                    if isinstance(value, np.ndarray) and value.ndim
+                    else np.asarray(value).item()
+                    for name, value in by_index.get(index, {}).items()
+                }
+                element = record_type()
+                element.__dict__.update(fields)
+                bound.append(element)
+            setattr(owner, pysafe(variable), bound)
+        for key, value in recorded.items():
+            match = re.fullmatch(r"(\w+?)__(\w+)", str(key))
+            if not match or str(key).lower() in arguments:
+                continue
+            element = re.fullmatch(r"(\w+?)__(\w+?)__(\d+)__(\w+)", str(key))
+            if element and (element.group(1).lower(), element.group(2).lower()) in elements:
+                continue
+            module, variable = match.group(1).lower(), match.group(2).lower()
+            lower = re.fullmatch(r"(\w+)__lb", variable)
+            keeper = _state_holder(own, own_name, module) if lower else None
+            if lower and keeper is not None and hasattr(keeper, "_f_set_state_lb"):
+                # The run's lbound() of an array whose bounds only its
+                # ALLOCATE knew (the recorder's ``<module>__<var>__lb``):
+                # kept where the candidate's references read them.
+                keeper._f_set_state_lb(
+                    f"{module}.{lower.group(1)}", np.asarray(value).reshape(-1).tolist()
+                )
+                continue
+            status = re.fullmatch(r"(\w+)__(allocated|associated)", variable)
+            unset = _state_holder(own, own_name, module) if status else None
+            if status and unset is not None and hasattr(unset, pysafe(status.group(1))):
+                # The run held it with no target (the recorder's
+                # ``<module>__<var>__allocated`` zero): so does the candidate,
+                # whatever an earlier replay in this process left there.
+                if not np.asarray(value).reshape(-1).any():
+                    setattr(unset, pysafe(status.group(1)), None)
+                continue
+            holder: Any = None
+            whole = pysafe(str(key).lower())
+            if own is not None and whole in vars(own) and _module_storage(own, whole) is not None:
+                # A SAVEd local (``<sub>__<local>``): the candidate keeps it
+                # as its own module state under the recorded name. Set as the
+                # candidate holds it -- a Python int stays an int, which a
+                # loop bound or a subscript needs.
+                target = _module_storage(own, whole)
+                if isinstance(target, np.ndarray):
+                    if target.size != np.asarray(value).size:
+                        return (
+                            f"the recording's {key} has {np.asarray(value).size} value(s) "
+                            f"where the candidate holds {target.size}"
+                        )
+                    target[...] = np.asarray(value).reshape(target.shape, order="F")
+                else:
+                    scalar = np.asarray(value).reshape(-1)[0]
+                    kind = type(target)
+                    setattr(
+                        own, whole, kind(scalar.item() if kind in (int, float, bool) else scalar)
+                    )
+                continue
+            holder = _state_holder(own, own_name, module)
+            if holder is None:
+                return (
+                    f"the recording carries {module}.{variable}, and the candidate imports no "
+                    f"module {module}_numpy to set it on"
+                )
+            spelled = pysafe(variable)
+            leaf = _record_leaf(holder, variable, build=True)
+            if leaf is not None and not hasattr(holder, spelled):
+                # A derived-type module scalar, leaf by leaf (``<module>__
+                # eqn_idx__adv__end``): set on the module's own record, as the
+                # candidate holds the component.
+                record, component = leaf
+                current = getattr(record, component, None)
+                given = np.asarray(value)
+                if isinstance(current, np.ndarray) or given.ndim:
+                    # A component array (``bc_x%vel_in(3)``): its elements, in
+                    # the shape the candidate holds, or as recorded.
+                    array = np.array(given, copy=True)
+                    if isinstance(current, np.ndarray) and current.size == array.size:
+                        current[...] = array.reshape(current.shape, order="F")
+                    else:
+                        setattr(record, component, array)
+                    continue
+                scalar = given.reshape(-1)[0]
+                kind = type(current)
+                setattr(
+                    record,
+                    component,
+                    kind(scalar.item()) if kind in (int, float, bool) else scalar.item(),
+                )
+                continue
+            target = _module_storage(holder, spelled)
+            if target is None and not hasattr(holder, spelled):
+                return (
+                    f"the recording carries {module}.{variable}, which {holder.__name__} "
+                    "does not hold"
+                )
+            # A variable the candidate holds unallocated (None) is an
+            # allocatable: bound to the recorded allocation, and a later
+            # recording of another extent (Duo's factorials_lookup, sized
+            # from each run's largest J) is another allocation of it.
+            allocations = getattr(holder, RECORDED_ALLOCATIONS, None)
+            if allocations is None:
+                allocations = set()
+                setattr(holder, RECORDED_ALLOCATIONS, allocations)
+            if isinstance(target, np.ndarray):
+                if target.size != np.asarray(value).size:
+                    if spelled in allocations:
+                        setattr(holder, spelled, value)
+                        continue
+                    return (
+                        f"the recording's {module}.{variable} has {np.asarray(value).size} "
+                        f"value(s) where the candidate holds {target.size}"
+                    )
+                target[...] = np.asarray(value).reshape(target.shape, order="F")
+            elif isinstance(target, np.generic):
+                setattr(holder, spelled, type(target)(np.asarray(value).reshape(-1)[0]))
+            else:
+                if target is None and isinstance(value, np.ndarray):
+                    allocations.add(spelled)
+                    # A copy: the call writes into what it is bound to, and
+                    # the recording's own input stays the pre-call state.
+                    value = np.array(value, copy=True)
+                setattr(holder, spelled, value)
+        return None
+
+    @staticmethod
+    def _serve_recorded_files(translated_fn: Any, records: dict[int, Any]) -> list[Any] | str:
+        """Connect each unit the recorded call read to its records.
+
+        Every translated module keeps its own unit table (the runtime is
+        emitted into each), and a READ in endf's contio and one in util's
+        skiprz read one file: the one served connection goes into every
+        table. A served unit left by an earlier call is disconnected first,
+        so a unit this call's recording does not carry reads as it would
+        without a recording -- not connected -- rather than on another
+        call's records."""
+        tables = [
+            vars(module)["_F_UNITS"]
+            for module in list(sys.modules.values())
+            if module is not None
+            and isinstance(vars(module).get("_F_UNITS"), dict)
+            and callable(vars(module).get("_f_serve"))
+        ]
+        for table in tables:
+            for unit in [u for u, conn in table.items() if getattr(conn, "served", False)]:
+                del table[unit]
+        if not records:
+            return []
+        own = sys.modules.get(getattr(translated_fn, "__module__", "") or "")
+        serve = vars(own).get("_f_serve") if own is not None else None
+        if not callable(serve):
+            return (
+                "the recording carries records the call read from a file, and the "
+                "candidate has no served unit to read them from"
+            )
+        served = []
+        for unit, taken in sorted(records.items()):
+            connection = serve(int(unit), taken)
+            for table in tables:
+                table[int(unit)] = connection
+            served.append(connection)
+        return served
+
+    @staticmethod
+    def _served_left(served: list[Any]) -> str | None:
+        """The refusal for records the candidate's call did not read."""
+        left = [conn for conn in served if conn.left()]
+        if not left:
+            return None
+        return "recorded file out of step: " + "; ".join(
+            f"the candidate read {conn.at} of the {len(conn.records)} record(s) "
+            f"the run read on unit {conn.unit}"
+            for conn in left
+        )
+
+    @staticmethod
+    def _recorded_state_outputs(
+        np: Any,
+        translated_fn: Any,
+        recorded: dict[str, Any],
+        sub: dict[str, Any],
+        unit_uid: str = "",
+    ) -> list[tuple[str, Any, Any, str]] | str:
+        """``(label, candidate's, recorded, dtype)`` per recorded OUTPUT
+        ``<module>__<variable>`` that is not an argument of ``sub`` (a flat
+        signature carries its state as arguments, compared as such): the
+        module state the call wrote (RAMSES ``upl`` averages children into
+        ``hydro_commons``' ``uold`` and takes nothing but cell indices; NJOY's
+        table fills), read from where the candidate keeps it after its call --
+        its own module for its own, the ``<module>_numpy`` stand-in or the
+        ``_<module>`` binding for another's. A recorded output the candidate
+        holds nowhere is a refusal: comparing the arguments only would pass a
+        call whose product nobody looked at."""
+        from recast.transform.numpy.vocabulary import pysafe
+
+        declared = {str(a["name"]).lower() for a in sub.get("args") or ()}
+        declared |= {str(sub.get(k) or "").lower() for k in ("result", "name")}
+        own = sys.modules.get(getattr(translated_fn, "__module__", "") or "")
+        own_name = str(unit_uid).rpartition(":")[2].lower()
+        held: list[tuple[str, Any, Any, str]] = []
+        for key, value in sorted(recorded.items()):
+            match = re.fullmatch(r"(\w+?)__(\w+)", str(key))
+            if not match or str(key).lower() in declared:
+                continue
+            module, variable = match.group(1).lower(), match.group(2).lower()
+            extents = re.fullmatch(r"(\w+)__extents", variable)
+            if extents:
+                # The recorder's ``<module>__<variable>__extents``: the call
+                # allocated the variable and defined none of its elements, so
+                # its product is the allocation -- compared with the shape of
+                # the array the candidate holds (none: zeros, which differ).
+                keeper = _state_holder(own, own_name, module)
+                spelled = pysafe(extents.group(1))
+                if keeper is None or not hasattr(keeper, spelled):
+                    return (
+                        f"the recording carries the extents {module}.{extents.group(1)} is "
+                        "allocated with after the call, and the candidate holds no such state "
+                        "to compare them with"
+                    )
+                recorded_extents = np.asarray(value).reshape(-1).astype(np.int32)
+                held_value = getattr(keeper, spelled)
+                shape = np.shape(held_value) if held_value is not None else ()
+                ours_extents = np.zeros(recorded_extents.size, dtype=np.int32)
+                if len(shape) == recorded_extents.size:
+                    ours_extents = np.asarray(shape, dtype=np.int32)
+                held.append((str(key).lower(), ours_extents, recorded_extents, "int32"))
+                continue
+            status = re.fullmatch(r"(\w+)__(allocated|associated)", variable)
+            if status:
+                # The recorder's ``<module>__<variable>__allocated``: the call
+                # left the variable with no target. The candidate's module
+                # holds ``None`` for an unallocated variable (its DEALLOCATE),
+                # so the status is whether it holds a value.
+                keeper = _state_holder(own, own_name, module)
+                spelled = pysafe(status.group(1))
+                if keeper is None or not hasattr(keeper, spelled):
+                    return (
+                        f"the recording carries whether {module}.{status.group(1)} is "
+                        f"{status.group(2)} after the call, and the candidate holds no "
+                        "such state to compare it with"
+                    )
+                present = getattr(keeper, spelled) is not None
+                held.append(
+                    (
+                        str(key).lower(),
+                        np.asarray([int(present)], dtype=np.int32),
+                        np.asarray(value).reshape(-1).astype(np.int32),
+                        "int32",
+                    )
+                )
+                continue
+            holder: Any = _state_holder(own, own_name, module)
+            if holder is None and (
+                module == own_name
+                or (own is not None and module == own.__name__.lower().removesuffix("_numpy"))
+            ):
+                holder = own
+            if holder is None:
+                holder = sys.modules.get(f"{module}_numpy")
+            if holder is None and own is not None:
+                holder = getattr(own, f"_{module}", None)
+            target = None if holder is None else _module_storage(holder, pysafe(variable))
+            leaf = None if holder is None or target is not None else _record_leaf(holder, variable)
+            if leaf is not None:
+                # A component of a derived-type module scalar the call wrote
+                # (m_cbc's ``is2%end``): read where the candidate keeps it.
+                target = getattr(*leaf)
+            if target is None:
+                return (
+                    f"the recording carries {module}.{variable} as written by the call, and "
+                    "the candidate holds no such state to compare it with"
+                )
+            recorded_value = np.asarray(value)
+            ours = np.asarray(target).reshape(-1, order="F")
+            if (
+                ours.dtype == bool
+                and recorded_value.dtype.kind in "iu"
+                and bool(np.isin(recorded_value, (0, 1)).all())
+            ):
+                # A LOGICAL array is written 1/0, one element a line (MFC's
+                # uniform_grid(3)); held as bool by the candidate, each element
+                # is the truth value it records. A recorded element that is
+                # neither is no LOGICAL, and the integer check refuses the bool.
+                recorded_value = recorded_value.astype(bool)
+            dtype = (
+                "bool"
+                if recorded_value.dtype == bool
+                else "int32"
+                if recorded_value.dtype.kind in "iu"
+                else "float64"
+            )
+            theirs = recorded_value.reshape(-1, order="F")
+            if ours.size != theirs.size:
+                return (
+                    f"{module}.{variable}: the recording wrote {theirs.size} value(s) where the "
+                    f"candidate holds {ours.size}"
+                )
+            held.append((str(key).lower(), np.copy(ours), theirs, dtype))
+        return held
+
+    @staticmethod
     def _recorded_inputs(
         np: Any, required: list[dict[str, Any]], sample: dict[str, Any]
     ) -> dict[str, Any] | str:
@@ -2503,9 +3783,24 @@ class BitexactVerifier(Verifier):
         inputs: dict[str, Any] = {}
         missing = []
         for argument in required:
-            if argument["intent"] == "OUT":
-                continue
             key = argument["name"].lower()
+            if argument["intent"] == "OUT":
+                if not argument.get("buffer"):
+                    continue
+                # An intent(out) array that is the caller's storage. The
+                # probe wrote what that storage held before the call (every
+                # array dummy is recorded as ``# INPUT``), the candidate
+                # writes into it, and the elements this call does not
+                # define come out as the caller's -- the bytes the Fortran's
+                # caller sees. A recording without the pre-call contents
+                # leaves nothing to hand over, and a replay does not invent
+                # a buffer any more than it invents an input.
+                if key not in recorded:
+                    missing.append(
+                        f"{argument['name']} (the pre-call contents of an intent(out) "
+                        "array that is the caller's storage)"
+                    )
+                    continue
             if key not in recorded:
                 missing.append(argument["name"])
                 continue
@@ -2517,6 +3812,83 @@ class BitexactVerifier(Verifier):
                 f"{', '.join(missing)}; a replay does not invent one"
             )
         return inputs
+
+    @staticmethod
+    def _reference_stopped_too(
+        truth_fn: Callable[..., Any], truth_kwargs: dict[str, Any], error: SystemExit
+    ) -> bool | dict[str, Any]:
+        """Whether the reference, asked the draw the candidate stopped on,
+        stopped the same way.
+
+        True where it ended its process with the candidate's status (or one
+        the harness could not collect); a verdict error where it answered
+        instead, or stopped with another status -- both are the translation
+        and the source disagreeing on the draw; False where it declined the
+        draw some other way (a bounds check, a shape the wrapper refused),
+        which leaves the candidate's own refusal to stand.
+        """
+        try:
+            truth_fn(**truth_kwargs)
+        except ReferenceAborted as aborted:
+            if _bounds_violation(aborted.runtime_error):
+                return False
+            ours = _stop_status(error.code)
+            theirs = aborted.exit_status
+            if ours is not None and theirs is not None and ours != theirs:
+                return {
+                    "error": f"candidate stopped with status {ours} where the reference stopped "
+                    f"with status {theirs}: {error}"
+                }
+            return True
+        except Exception:
+            return False
+        return {
+            "error": f"candidate raised: {type(error).__name__}: {error} on a draw the "
+            "reference answered"
+        }
+
+    @staticmethod
+    def _assumed_outputs(
+        np: Any,
+        assumed: list[dict[str, Any]],
+        inputs: dict[str, Any],
+        prior: dict[str, Any],
+        truth_kwargs: dict[str, Any],
+        spell: Callable[[str], str],
+        convention: str,
+    ) -> list[tuple[str, Any, Any]] | str:
+        """The post-call values of the dummies assumed INOUT, paired.
+
+        An array is the storage each side was handed and updated in place:
+        the candidate's is the drawn object, the reference's the copy the
+        wrapper took as ``inout``. A scalar the candidate cannot hand back
+        (its translation returns declared outputs only), so a scalar the
+        reference changed is the one thing here that cannot be compared,
+        and it is named rather than compared against the draw it started
+        from; one the reference left alone was an input on both sides.
+        """
+        pairs: list[tuple[str, Any, Any]] = []
+        for argument in assumed:
+            name = argument["name"]
+            theirs = truth_kwargs.get(spell(name))
+            if argument.get("dims"):
+                pairs.append((name, inputs[name], theirs))
+                continue
+            if convention != "f2py" or argument.get("dtype") == PROCEDURE_DTYPE:
+                continue
+            before = prior[name]
+            if argument.get("dtype") == "str":
+                changed = _character_bytes(np, theirs) != _character_bytes(np, before)
+            else:
+                changed = not bool(np.array_equal(np.asarray(theirs), np.asarray(before)))
+            if changed:
+                return (
+                    f"{name}: declared without INTENT, and the reference updated it "
+                    f"({np.asarray(before).item()!r} -> {np.asarray(theirs).item()!r}); the "
+                    "candidate hands back its declared outputs only, so state the "
+                    "intent (intent_overrides) for its post-call value to be compared"
+                )
+        return pairs
 
     @staticmethod
     def _truth_input(
@@ -2540,7 +3912,23 @@ class BitexactVerifier(Verifier):
             # and independence is not the point here: what makes the
             # comparison a comparison is that both sides call the same thing.
             return value
-        if convention == "f2py" and argument["intent"] == "INOUT" and not argument.get("dims"):
+        if argument.get("dtype") == "str" and not argument.get("dims"):
+            if convention != "f2py":
+                return value
+            # The wrapper's dummy is ``WRAPPER_CHARACTER_LEN`` wide whatever
+            # the callee declares; handed the whole width, blank-padded, so
+            # that nothing is left to what f2py fills a short string with.
+            # One the callee may write is a buffer the wrapper updates in
+            # place, the way a scalar INOUT is.
+            padded = str(value).ljust(WRAPPER_CHARACTER_LEN)[:WRAPPER_CHARACTER_LEN]
+            if argument["intent"] in ("INOUT", "UNKNOWN"):
+                return np.array(padded.encode("latin-1"), dtype=f"S{WRAPPER_CHARACTER_LEN}")
+            return padded
+        if (
+            convention == "f2py"
+            and argument["intent"] in ("INOUT", "UNKNOWN")
+            and not argument.get("dims")
+        ):
             if argument.get("dtype") == "bool":
                 # The wrapper carries a scalar LOGICAL INOUT as an integer,
                 # 0 or 1 (no portable buffer ABI for the logical itself).
@@ -2675,11 +4063,14 @@ class BitexactVerifier(Verifier):
             # therefore by exact name on both sides. Every required output was
             # preflighted before the candidate call; keep the same check here
             # as a fail-closed local invariant for direct callers.
-            mine = _returned(translated_out)
-            names = (
-                [sub.get("result") or "result"]
-                if sub["kind"] == "function"
-                else [a["name"] for a in outs_all]
+            names = _recorded_names(sub, outs_all)
+            # A function with no OUT dummy returns its result bare -- a tuple
+            # result is still one value; one with them returns the result
+            # first, then the dummies, as a subroutine returns its outputs.
+            mine = (
+                [translated_out]
+                if sub["kind"] == "function" and len(names) == 1
+                else _returned(translated_out)
             )
             if len(mine) != len(names):
                 return (
@@ -2687,13 +4078,21 @@ class BitexactVerifier(Verifier):
                     "out-intent argument(s)"
                 )
             ours_by_name = dict(zip(names, mine, strict=True))
-            wanted = names if sub["kind"] == "function" else [a["name"] for a in outs_required]
+            wanted = _recorded_names(sub, outs_required)
             missing = [name for name in wanted if name.lower() not in truth_out]
             if missing:
                 return (
                     "the recorded sample carries no value for required output(s) "
                     f"{', '.join(missing)}; partial output evidence is not a pass"
                 )
+            # An optional output is compared on the calls that passed it: the
+            # recorder writes it under present(), and the candidate was
+            # handed it on exactly those (see the replay's keywords).
+            wanted += [
+                a["name"]
+                for a in outs_all
+                if a.get("optional") and str(a["name"]).lower() in truth_out
+            ]
             pairs: list[tuple[str, Any, Any]] = []
             for name in wanted:
                 ours = ours_by_name[name]
@@ -2713,6 +4112,15 @@ class BitexactVerifier(Verifier):
 
         if sub["kind"] == "function":
             # Both sides return the result, whatever kind of reference this is.
+            # A function with an optional intent(out) dummy hands it back
+            # beside the result (the translation's ``(result, *outputs)``);
+            # the call made here supplies none of them, so the result is the
+            # tuple's first slot on whichever side returned one.
+            if any(a.get("optional") and a.get("intent") == "OUT" for a in sub["args"]):
+                if isinstance(translated_out, tuple):
+                    translated_out = translated_out[0]
+                if isinstance(truth_out, tuple):
+                    truth_out = truth_out[0]
             return [(sub.get("result") or "result", translated_out, truth_out)]
 
         if convention == "emitted":
@@ -2846,6 +4254,8 @@ class BitexactVerifier(Verifier):
             "complex128": np.complex128,
             "complex64": np.complex64,
         }
+        if argument["dtype"] == "str" and not argument.get("dims"):
+            return _draw_character(rng, argument)
         if argument["dtype"] not in kinds:
             # Unsupported dtypes are refused before any draw; this is the
             # invariant, not a default.
@@ -2994,6 +4404,80 @@ class BitexactVerifier(Verifier):
             )
         return shaped, True
 
+    def _reference_takes_as_drawn(
+        self,
+        np: Any,
+        truth_fn: Callable[..., Any],
+        as_drawn: dict[str, Any],
+        handed: list[dict[str, Any]],
+        spell: Callable[[str], str],
+        convention: str,
+        truth_paths: dict[str, Any],
+    ) -> bool:
+        """Whether the reference comes back from the draw *as drawn*, before
+        the profile shaped it.
+
+        Asked once the reference has stopped on the shaped draw, to say whose
+        stop it was. A source that takes the draw as drawn stopped on the
+        profile's edit, so the profile asserted something the source
+        refuses. One that does not come back from it either -- it stops
+        again, or raises -- refuses an input the profile never touched, and
+        the stop cannot be charged to the profile. Only a clean return
+        attributes the stop; anything else leaves the draw to be declined.
+        """
+        try:
+            kwargs = {
+                spell(a["name"]): self._truth_input(np, a, as_drawn[a["name"]], convention)
+                for a in handed
+            }
+            for argument_name, reference_path in truth_paths.items():
+                kwargs[spell(argument_name)] = reference_path
+            truth_fn(**kwargs)
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
+    def _extent_binder(
+        translated: Any, extents: dict[str, dict[str, str]] | None
+    ) -> Callable[[dict[str, int]], str | None] | None:
+        """A hook that gives the candidate's stand-in modules the extents the
+        reference's wrapper takes hidden (``OracleRef.handle
+        ['module_extents']``), or ``None`` when there are none.
+
+        The reference stores a hidden extent into the module variable it
+        names before the call (``wrappers_for``); on this side the emitted
+        translation reads the same variable off the sibling's translation,
+        imported as ``_<module>`` beside the candidate. Setting it to the
+        extent the arrays were drawn with is what makes the two calls one
+        comparison. Called per trial, because a shape refusal redraws the
+        free extents. Answers with the reason when a module cannot be
+        reached, so the gate fails there rather than comparing the callee's
+        loops over a zero the stand-in kept.
+        """
+        if not extents:
+            return None
+        from recast.transform.numpy.vocabulary import pysafe
+
+        def bind(trial_dims: dict[str, int]) -> str | None:
+            for extent, where in extents.items():
+                module = str(where["module"])
+                stand_in = getattr(translated, f"_{pysafe(module)}", None)
+                if stand_in is None:
+                    stand_in = sys.modules.get(f"{module}_numpy")
+                if stand_in is None:
+                    return (
+                        f"module extent {extent!r} is read from {module}.{where['name']}, "
+                        "which the candidate does not carry as a stand-in module"
+                    )
+                value = trial_dims.get(extent.lower())
+                if value is None:
+                    return f"module extent {extent!r} has no drawn value to bind"
+                setattr(stand_in, pysafe(str(where["name"])), int(value))
+            return None
+
+        return bind
+
     @staticmethod
     def _candidate_function(translated: Any, name: str) -> Any:
         """The emitted translation of the subprogram ``_SIGNATURES`` names.
@@ -3007,7 +4491,7 @@ class BitexactVerifier(Verifier):
         it stops being invisible to this gate.
         """
         found = getattr(translated, name, None)
-        if found is None and keyword.iskeyword(name):
+        if found is None and keyword.iskeyword(name.rstrip("_")):
             found = getattr(translated, f"{name}_", None)
         return found
 

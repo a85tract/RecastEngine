@@ -31,6 +31,8 @@ translate = ["numpy>=1.26"]
 # meson+ninja are f2py's build backend: the f2py-golden oracle shells out
 # to them when it compiles the reference.
 verify = ["numpy>=1.26", "sympy>=1.12", "mpmath>=1.3", "meson>=1.1", "ninja>=1.11"]
+# binary128: gfortran's real(16) as the NumPy translation's dtype (SLEEF backend)
+quad = ["numpy-quaddtype>=1.0"]
 dev = [
     "pytest>=8",
     "pytest-cov>=5",
@@ -185,7 +187,7 @@ ignore_missing_imports = true
 # mpmath for a higher-precision fold, scipy for erf/erfc. Both fall back to a
 # pure-Python path, so neither is a dependency of anything.
 [[tool.mypy.overrides]]
-module = ["mpmath.*", "scipy.*", "sympy.*", "jax.*", "numba.*"]
+module = ["mpmath.*", "scipy.*", "sympy.*", "jax.*", "numba.*", "numpy_quaddtype.*"]
 ignore_missing_imports = true
 
 # The Numba runtime's shims are annotated -- unlike the JAX backend below, this

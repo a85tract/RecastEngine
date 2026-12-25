@@ -154,17 +154,68 @@ def _f_vachar(x: Any) -> Any:
     return np.array([chr(int(v)) for v in np.ravel(x)], dtype=object).reshape(np.shape(x))
 
 
+def _f_floor_ceiling(x: Any, kind: Any, up: bool) -> Any:
+    """FLOOR (``up`` false) or CEILING of ``x`` into the INTEGER ``kind``, as
+    gfortran compiles them: the hardware truncation -- the kind's most
+    negative integer for a NaN, an infinity or a value past its range --
+    then one down where ``x >= t`` does not hold (one up where ``x <= t``
+    does not), wrapping. A NaN fails both comparisons, so ``floor(NaN)`` is
+    2147483647 and ``ceiling(NaN)`` -2147483647; ``floor(-3d10)`` is
+    2147483647 too. ``math.floor`` raised on the NaN and the infinity, grew
+    past the kind, and ignored KIND; ``astype(np.int32)`` answered
+    -2147483648 for all of these. Scalars and arrays alike."""
+    dtype = np.int64 if int(kind or 4) == 8 else np.int32
+    if type(x) in _F_REAL_SCALARS and math.isfinite(x):
+        whole = math.ceil(x) if up else math.floor(x)
+        bound = 2 ** (63 if dtype is np.int64 else 31)
+        if -bound <= whole < bound:
+            return dtype(whole)
+    a = np.asarray(x)
+    if a.dtype.kind in "iub":
+        return a.astype(dtype)[()]
+    if _fq_is(a):
+        # binary128: the gfortran runtime's own conversion, into the kind
+        # (``math.floor`` raised on a NaN or an infinity and grew past it)
+        name = ("ceiling" if up else "floor") + ("8" if dtype is np.int64 else "4")
+        return _fq_fn(name, x)
+    if a.dtype.kind != "f":
+        return math.ceil(x) if up else math.floor(x)
+    limit = 2.0 ** (63 if dtype is np.int64 else 31)
+    with np.errstate(invalid="ignore", over="ignore"):
+        t = np.trunc(a)
+        inside = (t >= -limit) & (t < limit)
+        whole = np.where(inside, np.where(inside, t, 0).astype(dtype), dtype(-limit))
+        if up:
+            out = whole + (~(a <= whole)).astype(dtype)
+        else:
+            out = whole - (~(a >= whole)).astype(dtype)
+    return np.asarray(out, dtype=dtype)[()]
+
+
+def _f_floor(x: Any, kind: Any = None) -> Any:
+    """Fortran FLOOR, the scalar table's spelling; see ``_f_floor_ceiling``.
+    A one-element array is the scalar ``math.floor`` made of it (a scalar
+    the bridge hands over by reference arrives as one)."""
+    if isinstance(x, np.ndarray) and x.size == 1:
+        x = x.reshape(())[()]
+    return _f_floor_ceiling(x, kind, False)
+
+
+def _f_ceiling(x: Any, kind: Any = None) -> Any:
+    """Fortran CEILING, the scalar table's spelling; see ``_f_floor``."""
+    if isinstance(x, np.ndarray) and x.size == 1:
+        x = x.reshape(())[()]
+    return _f_floor_ceiling(x, kind, True)
+
+
 def _f_vceil(x: Any, kind: Any = None) -> Any:
-    """Fortran CEILING returns an INTEGER of ``kind``, the default one
-    unless the source asks for 8."""
-    return np.ceil(x).astype(np.int64 if int(kind or 4) == 8 else np.int32)
+    """Fortran CEILING of an array: ``_f_ceiling``."""
+    return _f_floor_ceiling(x, kind, True)
 
 
 def _f_vfloor(x: Any, kind: Any = None) -> Any:
-    """Fortran FLOOR returns an INTEGER of ``kind``; np.floor returns float,
-    and ``astype(np.int32)`` of 3.0d10 is the int32 edge where
-    ``floor(x, kind=8)`` holds 30000000000 (FNP-D0005)."""
-    return np.floor(x).astype(np.int64 if int(kind or 4) == 8 else np.int32)
+    """Fortran FLOOR of an array: ``_f_floor``."""
+    return _f_floor_ceiling(x, kind, False)
 
 
 class _FLoopExit(Exception):
@@ -474,17 +525,107 @@ class _new_derived:  # noqa: N801  (the emitted name; not a class the engine exp
     pass
 
 
+class _Records(np.ndarray):
+    """An object array of derived-type records, each built on first access.
+
+    Fortran has every element of ``type(t) :: x(n)`` existing the moment
+    the array does; building them all up front is what the language does,
+    and it is also 4 KB of Python per record -- MFC's
+    ``patch_ib(num_ib_patches_max_namelist)`` is 216000 of them, 830 MB
+    per import of the module, in every process the gate spawns. So the
+    buffer starts as ``None``s and an element is made by the factory the
+    first time it is read, which is the same record the eager array would
+    have held there. Views and copies keep the factory.
+    """
+
+    _factory: Any = None
+
+    def __array_finalize__(self, obj: Any) -> None:
+        self._factory = getattr(obj, "_factory", None)
+
+    def __getitem__(self, key: Any) -> Any:
+        item = super().__getitem__(key)
+        if item is None and self._factory is not None:
+            item = self._factory()
+            super().__setitem__(key, item)
+        return item
+
+    def __iter__(self) -> Any:
+        for index in range(self.shape[0]):
+            yield self[index]
+
+    def __reduce__(self) -> Any:  # pickled across the gate's process boundary
+        base = super().__reduce__()
+        return (base[0], base[1], (base[2], self._factory))
+
+    def __setstate__(self, state: Any) -> None:
+        super().__setstate__(state[0])
+        self._factory = state[1]
+
+
+def _derived_records(factory: Any, shape: Any) -> Any:
+    """``type(t) :: x(shape)`` as module or local storage: see ``_Records``."""
+    records = np.empty(shape, dtype=object, order="F").view(_Records)
+    records._factory = factory
+    return records
+
+
 def _copy_derived(obj: Any) -> Any:
     """Fortran derived-type assignment is a DEEP copy (incl. array
-    components); python name binding is not."""
+    components); python name binding is not. A POINTER component is the
+    exception: the copy is associated with the same target (WW3's
+    ``gsu = gsu_create(...)``: ``gsu%ptr`` is the record the call made, its
+    ``xg8`` still the caller's grid). The factory names a record's pointer
+    components (``_f_pointers``); their values are kept, not copied."""
     import copy
 
-    return copy.deepcopy(obj)
+    memo: dict[int, Any] = {}
+    _f_keep_pointers(obj, memo, set())
+    return copy.deepcopy(obj, memo)
+
+
+def _f_keep_pointers(obj: Any, memo: dict[int, Any], seen: set[int]) -> None:
+    """Seed ``deepcopy``'s memo with the targets of every POINTER component
+    reached through the records ``obj`` holds by value."""
+    if id(obj) in seen:
+        return
+    seen.add(id(obj))
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == object:
+            for item in obj.flat:
+                if item is not None:
+                    _f_keep_pointers(item, memo, seen)
+        return
+    fields = getattr(obj, "__dict__", None)
+    if not fields:
+        return
+    pointers = fields.get("_f_pointers") or ()
+    for name, value in fields.items():
+        if value is None or isinstance(value, (bool, int, float, str, tuple)):
+            continue
+        if name in pointers:
+            memo[id(value)] = value
+        else:
+            _f_keep_pointers(value, memo, seen)
 
 
 def _f_trim(s: str) -> str:
     """Fortran TRIM: strip trailing blanks only."""
     return s.rstrip(" ")
+
+
+def _f_substr_set(s: str, lo: int, hi: int | None, v: str) -> str:
+    """``s(lo:hi) = v`` for a character scalar: characters lo..hi replaced by
+    ``v`` cut or blank-padded to the range, every other character kept; a
+    zero-length range changes nothing. The value is blank-extended to ``hi``
+    first: a character value's trailing blanks are implicit here."""
+    hi = len(s) if hi is None else int(hi)
+    lo = int(lo)
+    width = hi - lo + 1
+    if width <= 0:
+        return s
+    s = s.ljust(hi)
+    return s[: lo - 1] + str(v)[:width].ljust(width) + s[hi:]
 
 
 def _f_len_trim(s: str) -> int:
@@ -537,6 +678,35 @@ _INT32_LIMIT = 2147483648.0
 """One past the largest default INTEGER, as a float: the conversion's edge."""
 
 
+def _f_cmplx(x: Any, y: Any, dtype: Any = np.complex128) -> Any:
+    """Fortran CMPLX(X, Y [, KIND]) over arrays: the parts placed, not
+    combined by arithmetic, so a signed zero or an infinity in either part
+    survives (``x + 1j * y`` turns ``-0.0`` into ``+0.0`` and ``inf`` into
+    ``nan``). Each part rounds to the kind's real, as the compiler rounds it."""
+    real = np.asarray(x)
+    imag = np.asarray(y)
+    out = np.empty(np.broadcast(real, imag).shape, dtype=dtype)
+    out.real = real
+    out.imag = imag
+    return out
+
+
+def _f_maxval(a: Any, mask: Any, axis: Any = None) -> Any:
+    """Fortran MAXVAL(ARRAY, MASK=): the largest selected element, or -HUGE
+    of the array's type where nothing is selected."""
+    arr = np.asarray(a)
+    floor = np.finfo(arr.dtype).min if arr.dtype.kind == "f" else -np.iinfo(arr.dtype).max
+    return np.max(np.where(mask, arr, floor), axis=axis)
+
+
+def _f_minval(a: Any, mask: Any, axis: Any = None) -> Any:
+    """Fortran MINVAL(ARRAY, MASK=): the smallest selected element, or +HUGE
+    of the array's type where nothing is selected."""
+    arr = np.asarray(a)
+    ceiling = np.finfo(arr.dtype).max if arr.dtype.kind == "f" else np.iinfo(arr.dtype).max
+    return np.min(np.where(mask, arr, ceiling), axis=axis)
+
+
 def _f_int(x: Any, kind: Any = None) -> Any:
     """Fortran INT: truncate toward zero, into an integer of the given kind.
 
@@ -552,15 +722,13 @@ def _f_int(x: Any, kind: Any = None) -> Any:
     limit = _INT32_LIMIT * (2**32 if dtype is np.int64 else 1)
     if isinstance(x, (int, np.integer)):
         return dtype(x)
-    if isinstance(x, np.ndarray):
-        # ``int`` of an array elementwise, the same conversion per element;
-        # ``float(x)`` below raised on any array of more than one (FNP-D0036).
-        if np.issubdtype(x.dtype, np.integer):
-            return x.astype(dtype)
-        values = x.astype(np.float64)
-        with np.errstate(invalid="ignore"):
-            inside = (values >= -limit) & (values < limit)
-            return np.where(inside, np.trunc(np.where(inside, values, 0.0)), -limit).astype(dtype)
+    if isinstance(x, np.ndarray) and x.size != 1:
+        # An array the emitter could not rank (``int(b%a)``): per element. A
+        # one-element array stays the scalar it was (a scalar the bridge
+        # hands over by reference arrives as one).
+        return _f_vint(x, kind)
+    if _fq_is(x):
+        return _fq_int(x, kind)
     value = float(x)
     if not -limit <= value < limit:  # NaN compares false and lands here too
         return dtype(-limit)
@@ -611,52 +779,70 @@ def _f_vmax(a: Any, b: Any) -> Any:
 
 
 def _f_anint(x: Any) -> Any:
-    """Fortran ANINT: the nearest whole number, halves away from zero, as a
-    REAL of the argument's kind -- C's ``round``, which is what gfortran
-    calls.
+    """Fortran ANINT: the nearest whole number, halves away from zero, a REAL
+    of the argument's kind -- C's ``round``/``roundf``, which gfortran calls.
 
-    ``np.round`` -- the spelling this replaced -- rounds halves to *even*:
-    ``anint(2.5)`` came out 2.0 and ``anint(-2.5)`` -2.0 where Fortran says
-    3.0 and -3.0 (FNP-D0004). ``floor(x + 0.5)`` is not the fix either: the
-    addition rounds, so 0.49999999999999994 + 0.5 is 1.0 and the "nearest"
-    whole number of something below a half would be one. The fractional
-    part ``x - trunc(x)`` is exact in binary floating point, so comparing
-    *it* with a half decides without rounding anything. A NaN compares
-    false and stays NaN; an infinity's fraction is NaN and it stays itself;
-    ``-0.3`` keeps its sign, as ``round`` does.
-
-    Scalars and arrays alike, so the one name serves the scalar and the
-    array spelling and the JAX shim can answer for it.
-    """
+    ``np.round`` rounds halves to *even*: ``anint(2.5)`` came out 2.0 and
+    ``anint(-0.5)`` -0.0 where gfortran gives 3.0 and -1.0. Nor is it
+    ``floor(x + 0.5)``: the addition rounds, so 0.49999999999999994 + 0.5 is
+    1.0. The fraction ``x - trunc(x)`` is exact in binary floating point, so
+    comparing *it* with a half rounds nothing. A NaN compares false and stays
+    NaN; an infinity's fraction is NaN and it stays itself; ``-0.3`` keeps its
+    sign. Scalars and arrays alike, real(4) staying real(4)."""
+    if type(x) in _F_REAL_SCALARS and math.isfinite(x):
+        # the scalar path in integers, exact (``x - t`` is), and a NINT in a
+        # loop pays a microsecond rather than a handful of ufunc calls
+        t = int(x)  # truncation toward zero; math.trunc rejects np.float32
+        frac = x - t
+        r = t + 1 if frac >= 0.5 else t - 1 if frac <= -0.5 else t
+        return type(x)(r) if r else type(x)(math.copysign(0.0, x))
     t = np.trunc(x)
-    if np.ndim(x) == 0:
-        return t + math.copysign(1.0, x) if math.isfinite(x) and abs(x - t) >= 0.5 else t
     with np.errstate(invalid="ignore"):  # inf - inf, whose NaN picks ``t``
-        return np.where(np.abs(x - t) >= 0.5, t + np.copysign(1.0, x), t)
+        out = np.where(np.abs(x - t) >= 0.5, t + np.copysign(np.ones_like(t), x), t)
+    return out[()] if out.ndim == 0 else out
+
+
+_F_REAL_SCALARS = (float, np.float64, np.float32)
+"""The scalar types the rounding shims answer in Python integers."""
+
+
+def _f_lround(x: Any) -> Any:
+    """C's ``lround`` (``lroundf``), which gfortran calls for NINT: ``_f_anint``
+    into a 64-bit integer, and INT64_MIN -- the hardware conversion's answer
+    -- for a NaN, an infinity or anything past the int64 range."""
+    r = np.asarray(_f_anint(x))
+    with np.errstate(invalid="ignore"):
+        inside = (r >= -(2.0**63)) & (r < 2.0**63)
+    return np.where(inside, np.where(inside, r, 0).astype(np.int64), np.int64(-(2**63)))
 
 
 def _f_nint(x: Any, kind: Any = None) -> Any:
-    """Fortran NINT: round half away from zero (not banker's rounding).
-    Python round() uses banker's rounding: round(0.5)=0, round(2.5)=2.
-    Fortran NINT: NINT(0.5)=1, NINT(2.5)=3.
+    """Fortran NINT: round half away from zero (not banker's rounding), into
+    the INTEGER ``kind`` (4 or 8, as for ``_f_int``).
 
-    Rounded by ``_f_anint`` and converted by ``_f_int``: ``floor(x + 0.5)``,
-    which this used to be, rounds 0.49999999999999994 up to 1 and an odd
-    integer above 2**52 up to the next even one, and ``math.floor`` of a NaN
-    raised where the compiled ``lround`` answers INT64_MIN. ``kind`` is the
-    result's, 4 or 8, as for ``_f_int``.
+    gfortran computes even a default-kind NINT as the 64-bit ``lround`` and
+    keeps its low 32 bits: ``nint(3.0d10)`` is -64771072, ``nint(2d0**52+1)``
+    is 1 and ``nint`` of a NaN -- INT64_MIN, whose low half is zero -- is 0.
+    ``floor(x + 0.5)``, which this used to be, rounded 0.49999999999999994 up
+    to 1 and an odd integer above 2**52 up to the next even one, and raised
+    on a NaN or an int32 overflow.
 
-    gfortran computes even a default-kind NINT as that 64-bit ``lround``
-    and keeps its low 32 bits, so the default kind is not ``_f_int``'s
-    saturating conversion: ``nint(3.0d10)`` is -64771072, not -2147483648,
-    and ``nint`` of a NaN -- INT64_MIN, whose low half is zero -- is 0."""
+    An array too, element by element: the emitter spells NINT with the scalar
+    name wherever it cannot rank the argument (``nint(b%a)``, a record's
+    array component), and ``np.int32`` of a REAL array truncates, silently --
+    ``nint([0.5, 1.5, 2.5])`` came out ``[0, 1, 2]``."""
+    wide = int(kind or 4) == 8
+    if type(x) in _F_REAL_SCALARS:
+        r = int(_f_anint(x)) if math.isfinite(x) else -(2**63)
+        if not -(2**63) <= r < 2**63:
+            r = -(2**63)
+        return np.int64(r) if wide else np.int32((r + 2**31) % 2**32 - 2**31)
     if isinstance(x, (float, np.floating)) or (
-        isinstance(x, np.ndarray) and not np.issubdtype(x.dtype, np.integer)
+        isinstance(x, np.ndarray) and x.dtype.kind not in "iub"
     ):
-        # An array too: ``np.int32`` of a REAL array truncates, silently.
-        wide = _f_int(_f_anint(x), 8)
-        return wide if int(kind or 4) == 8 else wide.astype(np.int32)
-    return np.int64(x) if int(kind or 4) == 8 else np.int32(x)
+        rounded = _f_lround(x)
+        return (rounded if wide else rounded.astype(np.int32))[()]
+    return np.int64(x) if wide else np.int32(x)
 
 
 def _f_sign(a: Any, b: Any) -> Any:
@@ -699,6 +885,94 @@ def _f_int_div(a: Any, b: Any) -> Any:
     return int(a / b)
 
 
+def _f_cdiv(a: Any, b: Any) -> Any:
+    """Complex ``a / b`` as gfortran computes it: under its default
+    ``-fcx-fortran-rules`` the compiler expands the division inline by
+    Smith's range reduction (GCC's ``expand_complex_div_wide``), branching
+    on ``|br| < |bi|``, with no NaN recovery. NumPy multiplies by a
+    reciprocal instead, which differs in the last bits on a large share of
+    operands (CARMA's ``miess``: 1-26 ULP). Scalars and arrays alike; a real
+    operand is the complex with a zero imaginary part, as the compiler
+    converts it."""
+    a = np.asarray(a, dtype=np.complex128)
+    b = np.asarray(b, dtype=np.complex128)
+    ar, ai, br, bi = a.real, a.imag, b.real, b.imag
+    with np.errstate(all="ignore"):
+        low = np.abs(br) < np.abs(bi)
+        # |br| < |bi|
+        ratio1 = br / bi
+        div1 = (br * ratio1) + bi
+        tr1 = ((ar * ratio1) + ai) / div1
+        ti1 = ((ai * ratio1) - ar) / div1
+        # otherwise
+        ratio2 = bi / br
+        div2 = (bi * ratio2) + br
+        tr2 = ((ai * ratio2) + ar) / div2
+        ti2 = (ai - (ar * ratio2)) / div2
+        out = np.empty(np.broadcast(a, b).shape, dtype=np.complex128)
+        out.real = np.where(low, tr1, tr2)
+        out.imag = np.where(low, ti1, ti2)
+    return out[()] if out.ndim == 0 else out
+
+
+def _f_c4parts(z: Any) -> tuple[Any, Any]:
+    """A complex(4) operand's two binary32 parts (an integer or real one
+    converted to the complex, as Fortran converts it)."""
+    z = np.asarray(z)
+    if not np.iscomplexobj(z):
+        return z.astype(np.float32), np.zeros_like(z, dtype=np.float32)
+    z = z.astype(np.complex64)
+    return z.real, z.imag
+
+
+def _f_c4(real: Any, imag: Any) -> Any:
+    """The complex(4) of two binary32 parts, placed (a scalar as a scalar)."""
+    out = np.empty(np.broadcast(real, imag).shape, dtype=np.complex64)
+    out.real = real
+    out.imag = imag
+    return out[()] if out.ndim == 0 else out
+
+
+def _f_c4mul(a: Any, b: Any) -> Any:
+    """Complex(4) ``a * b`` as gfortran computes it: GCC's expansion under
+    ``-fcx-fortran-rules`` (no NaN recovery), ``ar*br - ai*bi`` and
+    ``ar*bi + ai*br``, each product and sum rounded to binary32 -- separate
+    NumPy operations, never fused (NumPy's complex64 loops may use FMA). A
+    real or integer operand multiplies the parts, as GCC expands a product
+    whose operand it knows has no imaginary part."""
+    with np.errstate(all="ignore"):
+        if not (np.iscomplexobj(a) and np.iscomplexobj(b)):
+            z, r = (a, b) if np.iscomplexobj(a) else (b, a)
+            zr, zi = _f_c4parts(z)
+            r = np.asarray(r).astype(np.float32)
+            return _f_c4(zr * r, zi * r)
+        ar, ai = _f_c4parts(a)
+        br, bi = _f_c4parts(b)
+        return _f_c4((ar * br) - (ai * bi), (ar * bi) + (ai * br))
+
+
+def _f_c4div(a: Any, b: Any) -> Any:
+    """Complex(4) ``a / b`` as gfortran computes it: Smith's range reduction
+    (``_f_cdiv``) in binary32; by a real or integer, the parts divided, as
+    GCC expands a quotient whose divisor has no imaginary part."""
+    with np.errstate(all="ignore"):
+        ar, ai = _f_c4parts(a)
+        if not np.iscomplexobj(b):
+            r = np.asarray(b).astype(np.float32)
+            return _f_c4(ar / r, ai / r)
+        br, bi = _f_c4parts(b)
+        low = np.abs(br) < np.abs(bi)
+        ratio1 = br / bi
+        div1 = (br * ratio1) + bi
+        tr1 = ((ar * ratio1) + ai) / div1
+        ti1 = ((ai * ratio1) - ar) / div1
+        ratio2 = bi / br
+        div2 = (bi * ratio2) + br
+        tr2 = ((ai * ratio2) + ar) / div2
+        ti2 = (ai - (ar * ratio2)) / div2
+        return _f_c4(np.where(low, tr1, tr2), np.where(low, ti1, ti2))
+
+
 def _f_io_values(items: Any) -> list[Any]:
     """An output item list, one value per element.
 
@@ -723,7 +997,8 @@ def _f_list_write(*items: Any) -> Any:
     reproduce another language's output byte for byte. An ``integer`` is a
     12-column right-justified field; a ``real(8)`` is 26 columns (a G25.17E3
     field and the blank that separates it from the next); a ``character`` is a
-    blank and then its own characters; a ``logical`` is a blank and ``T`` or
+    blank and then its own characters, the blank left out after another
+    character item; a ``logical`` is a blank and ``T`` or
     ``F``. Nothing is prepended to the record: the leading blank a
     list-directed record famously starts with is the first field's own
     padding, and adding one as well put every record a column out.
@@ -734,10 +1009,17 @@ def _f_list_write(*items: Any) -> Any:
     of something already validated against real output.
     """
     out = ""
+    after_character = False
     for it in _f_io_values(items):
         if isinstance(it, str):
-            out += " " + it
-        elif isinstance(it, (bool, np.bool_)):
+            # No separator between two adjacent character items (DELIM is
+            # NONE): CISM's ``write(iulog,*) trim(field_string), ': i, j,
+            # rank =', ...`` is the one run of text ``usrf (m): i, j, ...``.
+            out += it if after_character else " " + it
+            after_character = True
+            continue
+        after_character = False
+        if isinstance(it, (bool, np.bool_)):
             out += " T" if it else " F"
         elif isinstance(it, (int, np.integer)):
             out += "%12d" % int(it)  # noqa: UP031
@@ -866,21 +1148,19 @@ def _fmt_one(u: str, v: Any) -> str:
         ew = int(ee) if ee else 2
         x = float(v)
         if x == 0.0:
-            mant, exp = 0.0, 0
+            mant, exp = f"{0.0:.{d}f}", 0
         else:
-            exp = int(np.floor(np.log10(abs(x))))
-            if sci:
-                mant = round(x / 10.0**exp, d)
-                if abs(mant) >= 10.0:
-                    mant /= 10.0
-                    exp += 1
-            else:
-                exp += 1
-                mant = round(x / 10.0**exp, d)
-                if abs(mant) >= 1.0:
-                    mant /= 10.0
-                    exp += 1
-        s = f"{mant:.{d}f}E{'+' if exp >= 0 else '-'}{abs(exp):0{ew}d}"
+            # The digits are the value's own, correctly rounded (what the
+            # compiled WRITE prints): Python's ``e`` conversion of the
+            # double. Dividing by ``10.0**exp`` first rounds twice --
+            # ``E24.17`` of 30.0 came out ``0.29999999999999999E+02``.
+            sig = d + 1 if sci else d
+            head, _, tail = f"{abs(x):.{max(sig - 1, 0)}e}".partition("e")
+            figures = head.replace(".", "")[: max(sig, 1)]
+            exp = int(tail) if sci else int(tail) + 1
+            body = f"{figures[0]}.{figures[1:]}" if sci else f"0.{figures[:d]}"
+            mant = ("-" if x < 0 else "") + body
+        s = f"{mant}E{'+' if exp >= 0 else '-'}{abs(exp):0{ew}d}"
         return fit(s, w)
     if u[0] == "G":
         width, decimals = u[1:].split(".")
@@ -913,8 +1193,8 @@ def _f_reshape(source: Any, shape: Any, pad: Any = None, order: Any = None) -> A
     if flat.size < size:
         if pad is None or np.size(pad) == 0:
             raise ValueError(f"RESHAPE: {flat.size} source elements for {size}, and no PAD")
-        fill = np.resize(np.ravel(pad, order="F"), size - flat.size)
-        flat = np.concatenate([flat, fill])
+        padding = np.resize(np.ravel(pad, order="F"), size - flat.size)
+        flat = np.concatenate([flat, padding])
     flat = flat[:size]
     if order is None:
         return np.reshape(flat, extents, order="F")
@@ -953,6 +1233,13 @@ def _f_loc(array: Any, extremum: str, mask: Any = None, dim: Any = None) -> Any:
     values = np.asarray(array)
     if dim is not None:
         axis = int(dim) - 1
+        if mask is not None:
+            lines = np.moveaxis(values, axis, -1)
+            chosen = np.moveaxis(np.broadcast_to(mask, values.shape), axis, -1)
+            out = np.zeros(lines.shape[:-1], dtype=np.int64)
+            for at in np.ndindex(*out.shape):
+                out[at] = _f_loc(lines[at], extremum, chosen[at])[0]
+            return out[()]
         if values.ndim == 1:
             return _f_loc(values, extremum)[0]
         if values.size == 0:
@@ -1010,35 +1297,70 @@ def _f_index(string: str, substring: str) -> int:
     return p + 1 if p >= 0 else 0
 
 
-def _f_huge(x: Any, dtype: Any = None) -> Any:
-    """Fortran HUGE: largest representable value of the argument's kind.
+def _model_dtype(x: Any, declared: Any = None) -> Any:
+    """The numeric kind an inquiry answers about: the dtype of a NumPy scalar
+    or array, float64 for a Python float (the translation's default real),
+    int32 for a Python int (its default integer).
 
-    ``dtype`` is the kind as the declaration gives it, which the emitter
-    passes: the Python type of ``x`` is not the kind -- an ``integer(8)``
-    holds a Python int, and so does a ``real(8)`` assigned ``0`` -- and
-    guessing from it answered the int32 maximum for both (FNP-D0008,
-    FNP-D0039). Without one, the old guess. A REAL answer is a float64,
-    the precision this translation computes in, holding the kind's value
-    exactly."""
-    if dtype is None:
-        if isinstance(x, (float, np.floating)):
-            return np.finfo(np.float64).max
-        return np.iinfo(np.int32).max
-    if str(dtype).startswith("int"):
-        return int(np.iinfo(dtype).max)
-    return np.float64(np.finfo(dtype).max)
+    ``declared`` is the kind as the declaration gives it, which the emitter
+    passes where it knows it: the Python type of ``x`` is not the kind -- an
+    ``integer(8)`` holds a Python int, and so does a ``real(8)`` assigned
+    ``0`` (FNP-D0008, FNP-D0039)."""
+    if declared is not None:
+        return np.dtype(declared)
+    dtype = getattr(x, "dtype", None)
+    if dtype is not None:
+        return dtype
+    if isinstance(x, (bool, np.bool_)):
+        return np.dtype(np.int32)
+    return np.dtype(np.int32) if isinstance(x, int) else np.dtype(np.float64)
+
+
+def _f_huge(x: Any, dtype: Any = None) -> Any:
+    """Fortran HUGE: largest representable value of same type."""
+    dtype = _model_dtype(x, dtype)
+    if np.issubdtype(dtype, np.integer):
+        return np.iinfo(dtype).max
+    return np.finfo(dtype).max
 
 
 def _f_tiny(x: Any, dtype: Any = None) -> Any:
-    """Fortran TINY: smallest positive normalized value of the argument's
-    kind (``dtype``, as for ``_f_huge``; float64 without one)."""
-    return np.float64(np.finfo(dtype or np.float64).tiny)
+    """Fortran TINY: smallest positive normalized value."""
+    return np.finfo(_model_dtype(x, dtype)).tiny
 
 
 def _f_epsilon(x: Any, dtype: Any = None) -> Any:
-    """Fortran EPSILON: smallest difference from 1.0 of the argument's kind
-    (``dtype``, as for ``_f_huge``; float64 without one)."""
-    return np.float64(np.finfo(dtype or np.float64).eps)
+    """Fortran EPSILON: smallest difference from 1.0 of same type."""
+    return np.finfo(_model_dtype(x, dtype)).eps
+
+
+def _f_digits(x: Any, dtype: Any = None) -> int:
+    """Fortran DIGITS: significand bits of a real kind (53 double, 24
+    single), value bits of an integer kind (31, 63). ``two**(-digits(one))``
+    is how SLATEC's d1mach spells the machine epsilon."""
+    dtype = _model_dtype(x, dtype)
+    if np.issubdtype(dtype, np.integer):
+        return int(np.iinfo(dtype).bits) - 1
+    return int(np.finfo(dtype).nmant) + 1
+
+
+def _f_maxexponent(x: Any, dtype: Any = None) -> int:
+    """Fortran MAXEXPONENT: 1024 for double, 128 for single."""
+    return int(np.finfo(_model_dtype(x, dtype)).maxexp)
+
+
+def _f_minexponent(x: Any, dtype: Any = None) -> int:
+    """Fortran MINEXPONENT: -1021 for double, -125 for single."""
+    return int(np.finfo(_model_dtype(x, dtype)).minexp) + 1
+
+
+def _f_range(x: Any, dtype: Any = None) -> int:
+    """Fortran RANGE: the decimal exponent range, 307 for double, 37 for
+    single, 9 for a 32-bit integer, 18 for a 64-bit one."""
+    dtype = _model_dtype(x, dtype)
+    if np.issubdtype(dtype, np.integer):
+        return len(str(int(np.iinfo(dtype).max))) - 1
+    return int(-np.log10(float(np.finfo(dtype).tiny)))
 
 
 def _f_modulo(a: Any, p: Any) -> Any:
@@ -1072,32 +1394,62 @@ def _wrap_signed(v: Any, bits: int | None) -> Any:
     return v
 
 
-def _f_iand(a: Any, b: Any, bits: Any = None) -> Any:
-    """``bits`` is the operands' declared KIND in bits, which the emitter
-    passes where it knows it (FNP-D0009); otherwise it is read off their
-    dtypes, as ``_int_bits`` says."""
+def _bit_dtype(bits: int | None, *vals: Any) -> Any:
+    """The integer dtype an elemental bit intrinsic works in: the declared
+    KIND's (``bits=``), else the widest integer operand's, else default
+    INTEGER (32 bits)."""
+    width = bits or _int_bits(*vals) or 32
+    return np.dtype(f"int{width}")
+
+
+def _bit_elemental(op: Any, a: Any, b: Any, bits: int | None) -> Any:
+    """IAND/IOR/IEOR with an array operand (``where (h > 0) mask =
+    ior(mask, 1)``, CISM's glide_set_mask): elemental, element by element
+    in the operands' KIND, two's complement as the Fortran's. A scalar
+    operand is broadcast in that KIND."""
+    dt = _bit_dtype(bits, a, b)
+    return op(np.asarray(a).astype(dt), np.asarray(b).astype(dt))
+
+
+def _f_iand(a: Any, b: Any, bits: int | None = None) -> Any:
+    if (isinstance(a, np.ndarray) and a.ndim) or (isinstance(b, np.ndarray) and b.ndim):
+        return _bit_elemental(np.bitwise_and, a, b, bits)
     bits = bits or _int_bits(a, b)
     m = (1 << bits) - 1 if bits is not None else -1
     return _wrap_signed((int(a) & m) & (int(b) & m), bits)
 
 
-def _f_ior(a: Any, b: Any, bits: Any = None) -> Any:
+def _f_ior(a: Any, b: Any, bits: int | None = None) -> Any:
+    if (isinstance(a, np.ndarray) and a.ndim) or (isinstance(b, np.ndarray) and b.ndim):
+        return _bit_elemental(np.bitwise_or, a, b, bits)
     bits = bits or _int_bits(a, b)
     m = (1 << bits) - 1 if bits is not None else -1
     return _wrap_signed((int(a) & m) | (int(b) & m), bits)
 
 
-def _f_ieor(a: Any, b: Any, bits: Any = None) -> Any:
+def _f_ieor(a: Any, b: Any, bits: int | None = None) -> Any:
+    if (isinstance(a, np.ndarray) and a.ndim) or (isinstance(b, np.ndarray) and b.ndim):
+        return _bit_elemental(np.bitwise_xor, a, b, bits)
     bits = bits or _int_bits(a, b)
     m = (1 << bits) - 1 if bits is not None else -1
     return _wrap_signed((int(a) & m) ^ (int(b) & m), bits)
 
 
-def _f_ishft(i: Any, shift: Any, bits: Any = None) -> Any:
+def _f_ishft(i: Any, shift: Any, bits: int | None = None) -> Any:
     """Fortran ISHFT: a LOGICAL shift (zero-fill), positive = left, negative
-    = right, within the operand's bit width (#15) -- ``bits`` where the
-    emitter knows the declared kind, which a literal ``1`` has and a dtype
-    does not say (FNP-D0009)."""
+    = right, within the operand's bit width (#15): its dtype's, or the
+    declared KIND's the emitter passes (``bits=``) for a Python int.
+    Elemental over an array operand: the unsigned view of each element
+    shifted, a shift of the width or more giving 0."""
+    if (isinstance(i, np.ndarray) and i.ndim) or (isinstance(shift, np.ndarray) and shift.ndim):
+        dt = _bit_dtype(bits, i)
+        width = dt.itemsize * 8
+        u = np.asarray(i).astype(dt).view(np.dtype(f"uint{width}"))
+        s: Any = np.asarray(shift).astype(np.int64)
+        u, s = np.broadcast_arrays(u, s)
+        k = np.minimum(np.abs(s), width - 1).astype(u.dtype)
+        shifted = np.where(s >= 0, u << k, u >> k)
+        return np.where(np.abs(s) >= width, 0, shifted).astype(u.dtype).view(dt)
     s = int(shift)
     bits = bits or _int_bits(i)
     v = int(i)
@@ -1129,11 +1481,16 @@ _F_KINDS = {
 
 
 def _f_kind(x: Any, dtype: Any = None) -> Any:
-    """Fortran KIND of the argument's declared ``dtype``, which the emitter
-    passes (``real(4)`` is 4 whatever float holds it, FNP-D0007); without
-    one, the old guess from the Python type."""
+    """Fortran KIND: of an array, its elements' kind (``kind(iquanta2ilevel)``
+    of a default INTEGER array is 4, not 1), which numpy's dtype carries; the
+    declared ``dtype``'s where the emitter passes it (``real(4)`` is 4
+    whatever float holds it, FNP-D0007)."""
     if dtype is not None:
         return _F_KINDS[str(dtype)]
+    if isinstance(x, np.ndarray) and x.dtype.kind in "biufc":
+        if x.dtype.kind == "b":
+            return 4  # a LOGICAL is held as numpy bool; its kind is the default's
+        return x.dtype.itemsize // (2 if x.dtype.kind == "c" else 1)
     if isinstance(x, (float, np.floating)):
         return 8
     if isinstance(x, (int, np.integer)):
@@ -1141,46 +1498,14 @@ def _f_kind(x: Any, dtype: Any = None) -> Any:
     return 1
 
 
-def _f_precision(x: Any, dtype: Any = None) -> Any:
-    """Fortran PRECISION: decimal digits of the argument's kind -- 6 for a
-    single, 15 for a double, a complex's that of its parts (``dtype``, as
-    for ``_f_kind``; a double without one)."""
-    return int(np.finfo(dtype or np.float64).precision)
-
-
-def _f_digits(x: Any, dtype: Any) -> Any:
-    """Fortran DIGITS of the argument's declared kind (the emitter passes
-    it, FNP-D0027): the model's significant binary digits -- 31 and 63 for
-    the integers, 24 and 53 for the reals."""
-    if str(dtype).startswith("int"):
-        return int(np.iinfo(dtype).bits) - 1
-    return int(np.finfo(dtype).nmant) + 1
-
-
-def _f_range(x: Any, dtype: Any) -> Any:
-    """Fortran RANGE: the decimal exponent range of the declared kind --
-    9 and 18 for the integers, 37 and 307 for the reals and their complexes."""
-    if str(dtype).startswith("int"):
-        return int(math.log10(np.iinfo(dtype).max))
-    info = np.finfo(dtype)
-    return min(int(math.log10(info.max)), int(-math.log10(info.tiny)))
-
-
-def _f_maxexponent(x: Any, dtype: Any) -> Any:
-    """Fortran MAXEXPONENT of the declared real kind: 128, 1024."""
-    return int(np.finfo(dtype).maxexp)
-
-
-def _f_minexponent(x: Any, dtype: Any) -> Any:
-    """Fortran MINEXPONENT of the declared real kind: -125, -1021. One above
-    NumPy's ``minexp``: Fortran's model puts the significand in [1/2, 1),
-    IEEE's in [1, 2)."""
-    return int(np.finfo(dtype).minexp) + 1
-
-
 def _f_bit_size(x: Any, dtype: Any) -> Any:
     """Fortran BIT_SIZE of the declared integer kind: 32, 64."""
     return int(np.iinfo(dtype).bits)
+
+
+def _f_precision(x: Any, dtype: Any = None) -> Any:
+    """Fortran PRECISION: decimal digits of a real kind, 15 double, 6 single."""
+    return int(np.finfo(_model_dtype(x, dtype)).precision)
 
 
 def _f_radix(x: Any) -> Any:
@@ -1232,6 +1557,110 @@ def _f_ubound(arr: Any, dim: Any = None, lower: Any = None) -> Any:
     return np.array(highs, dtype=np.int32)
 
 
+def _f_component_lb(holder: Any, name: str, axis: int) -> int:
+    """The lower bound of ``holder``'s allocatable component ``name`` along
+    ``axis`` (from 1): the bounds its ALLOCATE -- or the recording the
+    object was built from -- gave it, 1 where the object carries none. An
+    allocatable component keeps its bounds; a NumPy array has none, so the
+    object holds them beside the component (``_f_set_component_lb``)."""
+    bounds = getattr(holder, "_f_lb", None)
+    if not bounds or name not in bounds:
+        return 1
+    return int(bounds[name][axis - 1])
+
+
+def _f_records(records: Any) -> Any:
+    """An array of records as an array, whatever its Python spelling: a
+    NumPy object array as it is, a list of records as a rank-1 object array
+    (to be subscripted like one)."""
+    if isinstance(records, np.ndarray):
+        return records
+    made = np.empty((len(records),), dtype=object)
+    for k, record in enumerate(records):
+        made[k] = record
+    return made
+
+
+def _f_record_parts(section: Any, part: Any) -> Any:
+    """``a(:)%c``, ``a(i:j)%c%d``: the component ``part`` reads of each record
+    of a section of an array of records, as an array of the section's shape
+    (array element order), each value as the record holds it -- the array
+    gfortran makes of the reference, as a value or a vector subscript."""
+    shape = np.shape(section)
+    # element by element through the section's own indexing: a ``_Records``
+    # array builds a record the first time it is read
+    values = [
+        part(section[np.unravel_index(k, shape, order="F")]) for k in range(int(np.prod(shape)))
+    ]
+    made = np.array(values) if values else np.zeros((0,), dtype=np.int32)
+    return made.reshape(shape, order="F")
+
+
+def _f_set_record_parts(section: Any, path: str, value: Any) -> None:
+    """``a(:)%c = value``, ``a(i:j, :)%c%d = value``: the component ``path``
+    (dotted) of each record of a section of an array of records defined, in
+    array element order: a scalar ``value`` given to every record, an array
+    (the section's shape) element by element."""
+    shape = np.shape(section)
+    names = path.split(".")
+    values = None if np.ndim(value) == 0 else np.asarray(value)
+    if values is not None and values.shape != shape:
+        raise ValueError(f"a value of shape {values.shape} for a section of shape {shape}")
+    for k in range(int(np.prod(shape))):
+        at = np.unravel_index(k, shape, order="F")
+        record = section[at]
+        for name in names[:-1]:
+            record = getattr(record, name)
+        setattr(record, names[-1], value if values is None else values[at])
+
+
+def _f_remap(target: Any, shape: Any) -> Any:
+    """``p(l1:u1, l2:u2, ...) => target``: the first elements of ``target``
+    in array element order, in ``shape``, as a view -- a write through the
+    pointer is a write of the target. Fortran asks the target be simply
+    contiguous or of rank one; a target no view of that shape spells fails
+    by name rather than handing over a copy."""
+    shape = tuple(max(int(n), 0) for n in shape)
+    count = int(np.prod(shape)) if shape else 1
+    head = target[:count] if np.ndim(target) == 1 else np.reshape(target, (-1,), order="F")[:count]
+    made = np.reshape(head, shape, order="F")
+    if count and not np.shares_memory(made, target):
+        raise ValueError("a pointer remapped over a target no view of the new shape spells")
+    return made
+
+
+def _f_set_component_lb(holder: Any, name: str, lower: Any) -> None:
+    """Record the lower bounds ``lower`` (one per axis) of ``holder``'s
+    component ``name``, as an ALLOCATE of it states them."""
+    bounds = dict(getattr(holder, "_f_lb", None) or {})
+    bounds[name] = tuple(int(b) for b in lower)
+    holder._f_lb = bounds
+
+
+_F_STATE_LB: dict[str, tuple[int, ...]] = {}
+"""``module.name`` -> the lower bounds the executed ALLOCATE gave a module
+allocatable whose ALLOCATEs start it from different bases."""
+
+
+def _f_set_state_lb(key: str, lower: Any) -> None:
+    """Keep the bounds an ALLOCATE of a run-bounded module allocatable gave."""
+    _F_STATE_LB[key] = tuple(int(b) for b in lower)
+
+
+def _f_state_lb(key: str, axis: int) -> int:
+    """The lower bound along ``axis`` (from 1) of the module allocatable
+    ``key``, as its executed ALLOCATE set it. One held with no bounds beside
+    it (set from outside the module, a recording) has bounds nobody stated:
+    refused, not indexed from one."""
+    bounds = _F_STATE_LB.get(key)
+    if bounds is None:
+        raise RuntimeError(
+            f"lower bound of {key} unknown: it is allocated from different bases on "
+            "different paths, and no ALLOCATE of this module set the one it holds"
+        )
+    return int(bounds[axis - 1])
+
+
 def _f_c_loc(x: Any) -> Any:
     return id(x)
 
@@ -1261,6 +1690,147 @@ def _f_verfc(x: Any) -> Any:
     from scipy.special import erfc as _sp_erfc
 
     return _sp_erfc(x)
+
+
+def _f_velementwise(scalar: Any, x: Any) -> Any:
+    """``scalar`` applied to every element of ``x``, through libm: the
+    strict-libm path for the transcendental intrinsics whose NumPy ufunc is
+    an ULP off glibc, as ``_f_vexp`` is for ``exp``."""
+    return np.array([scalar(v) for v in np.ravel(x)]).reshape(np.shape(x))
+
+
+def _f_vsinh(x: Any) -> Any:
+    return _f_velementwise(math.sinh, x) if _LIBM_STRICT else np.sinh(x)
+
+
+def _f_vcosh(x: Any) -> Any:
+    return _f_velementwise(math.cosh, x) if _LIBM_STRICT else np.cosh(x)
+
+
+def _f_vasinh(x: Any) -> Any:
+    return _f_velementwise(math.asinh, x) if _LIBM_STRICT else np.arcsinh(x)
+
+
+def _f_vacosh(x: Any) -> Any:
+    return _f_velementwise(math.acosh, x) if _LIBM_STRICT else np.arccosh(x)
+
+
+def _f_vatanh(x: Any) -> Any:
+    return _f_velementwise(math.atanh, x) if _LIBM_STRICT else np.arctanh(x)
+
+
+def _f_libm_or_nan(scalar: Any) -> Any:
+    """``scalar`` as libm answers outside its domain: a NaN, where Python's
+    ``math`` raises (``asin(2.0)``)."""
+
+    def call(v: Any) -> Any:
+        try:
+            return scalar(v)
+        except ValueError:
+            return float("nan")
+
+    return call
+
+
+def _f_vatan(x: Any) -> Any:
+    """ATAN of an array: libm's ``atan`` per element, as the Fortran calls it
+    (CVMix's Bryan-Lewis profile, ``atan(bl3*(zw - bl4))``)."""
+    return _f_velementwise(math.atan, x) if _LIBM_STRICT else np.arctan(x)
+
+
+def _f_vasin(x: Any) -> Any:
+    return _f_velementwise(_f_libm_or_nan(math.asin), x) if _LIBM_STRICT else np.arcsin(x)
+
+
+def _f_vacos(x: Any) -> Any:
+    return _f_velementwise(_f_libm_or_nan(math.acos), x) if _LIBM_STRICT else np.arccos(x)
+
+
+def _f_vtan(x: Any) -> Any:
+    return _f_velementwise(_f_libm_or_nan(math.tan), x) if _LIBM_STRICT else np.tan(x)
+
+
+def _f_vatan2(y: Any, x: Any) -> Any:
+    """ATAN2 with an array argument, the other broadcast against it."""
+    if _LIBM_STRICT:
+        bc = np.broadcast(y, x)
+        return np.array([math.atan2(a, b) for a, b in bc]).reshape(bc.shape)
+    return np.arctan2(y, x)
+
+
+def _f_vnint(x: Any, kind: Any = None) -> Any:
+    """NINT of an array: ``_f_nint`` element by element -- the low 32 bits
+    of the 64-bit ``lround`` for the default kind, as gfortran computes it,
+    where ``astype(np.int32)`` of the rounded value answered INT32_MIN past
+    the int32 range and on a NaN."""
+    a = np.asarray(x)
+    if a.dtype.kind in "iub":
+        return a.astype(np.int64 if int(kind or 4) == 8 else np.int32)
+    return _f_nint(a, kind)
+
+
+def _f_vint(x: Any, kind: Any = None) -> Any:
+    """INT of an array: ``_f_int`` per element (truncation, and the most
+    negative integer of the kind for NaN and overflow, as the hardware's)."""
+    a = np.asarray(x)
+    dtype = np.int64 if int(kind or 4) == 8 else np.int32
+    return np.array([_f_int(v, kind) for v in np.ravel(a)], dtype=dtype).reshape(a.shape)
+
+
+def _f_vmod(a: Any, p: Any) -> Any:
+    """MOD with an array argument: the remainder of truncated division, sign
+    of ``a`` -- C ``fmod``, which gfortran calls for a real MOD, exact."""
+    return np.fmod(a, p)
+
+
+def _f_vdim(x: Any, y: Any) -> Any:
+    """DIM with an array argument: ``x - y`` where ``x > y``, else zero."""
+    difference = np.subtract(x, y)
+    return np.where(np.greater(x, y), difference, np.zeros_like(difference))
+
+
+def _f_vgamma(x: Any) -> Any:
+    return _f_velementwise(math.gamma, x)
+
+
+def _f_vlgamma(x: Any) -> Any:
+    return _f_velementwise(math.lgamma, x)
+
+
+def _f_bessel_j0(x: Any) -> Any:
+    from scipy.special import j0 as _sp_j0
+
+    return _sp_j0(x)
+
+
+def _f_bessel_j1(x: Any) -> Any:
+    from scipy.special import j1 as _sp_j1
+
+    return _sp_j1(x)
+
+
+def _f_bessel_y0(x: Any) -> Any:
+    from scipy.special import y0 as _sp_y0
+
+    return _sp_y0(x)
+
+
+def _f_bessel_y1(x: Any) -> Any:
+    from scipy.special import y1 as _sp_y1
+
+    return _sp_y1(x)
+
+
+def _f_bessel_jn(n: Any, x: Any) -> Any:
+    from scipy.special import jv as _sp_jv
+
+    return _sp_jv(n, x)
+
+
+def _f_bessel_yn(n: Any, x: Any) -> Any:
+    from scipy.special import yv as _sp_yv
+
+    return _sp_yv(n, x)
 
 
 class _FIntrinsicModule:
@@ -1428,6 +1998,108 @@ class _FConnection:
         """
 
 
+_F_SERVED_KINDS = {
+    "int32": "i",
+    "int64": "i",
+    "float64": "r",
+    "float32": "f",
+    "bool": "l",
+    "str": "a",
+}
+"""Item dtype -> the letter the recorder writes a record item of that type under."""
+
+
+class _FServed:
+    """A unit whose records a recording supplies: the recorded-file rule.
+
+    A record a recorded call read from a connected unit is an input of that
+    call. The recorder wrote each READ's items as the run read them; the
+    replay connects the unit to those records (``served``), and a READ takes
+    the next one and binds its values to the items in order. That happens
+    after conversion, so a formatted and an unformatted READ are served
+    alike. What does not match is a refusal, never a fill: a record with
+    another item count, kind or length is the candidate reading a file the
+    run did not read ("recorded file out of step"). REWIND and BACKSPACE
+    move nothing -- the READs after them were recorded as they happened.
+
+    ``records`` is ``[(status, [(kind, values), ...]), ...]`` in the order
+    the run read them: ``kind`` the recorder's letter (``i`` integer, ``r``
+    double, ``f`` single, ``l`` logical, ``a`` character), ``values`` one per
+    element. A nonzero ``status`` is the IOSTAT= the READ ended with.
+    """
+
+    served = True
+    form = "served"
+    access = "sequential"
+    path = None
+    partial = False
+
+    def __init__(self, unit: int, records: Any) -> None:
+        self.unit = int(unit)
+        self.records = list(records)
+        self.at = 0
+
+    def left(self) -> int:
+        """The records the run read and the candidate has not."""
+        return len(self.records) - self.at
+
+    def take(self, items: Any, strict: bool, blanks: Any) -> tuple[Any, ...]:
+        where = f"unit {self.unit}"
+        if self.at >= len(self.records):
+            raise OSError(
+                f"recorded file out of step: READ on {where} past its "
+                f"{len(self.records)} recorded record(s)"
+            )
+        status, recorded = self.records[self.at]
+        self.at += 1
+        if int(status) != 0:
+            if strict:
+                raise EOFError(f"Fortran I/O error {int(status)} reading {where}")
+            return (np.int32(int(status)), *blanks)
+        if len(recorded) != len(items):
+            raise OSError(
+                f"recorded file out of step: record {self.at} of {where} has "
+                f"{len(recorded)} item(s) where the READ lists {len(items)}"
+            )
+        values: list[Any] = []
+        for (dtype, count, width), (kind, data) in zip(items, recorded, strict=True):
+            if callable(count):
+                count = count(*values)
+            if _F_SERVED_KINDS.get(str(dtype)) != kind:
+                raise OSError(
+                    f"recorded file out of step: record {self.at} of {where} holds a "
+                    f"{kind!r} item where the READ reads {dtype}"
+                )
+            size = 1 if count is None else int(count)
+            if len(data) != size:
+                raise OSError(
+                    f"recorded file out of step: record {self.at} of {where} holds "
+                    f"{len(data)} value(s) where the READ takes {size}"
+                )
+            if dtype == "str":
+                if width is not None and any(len(text) != int(width) for text in data):
+                    raise OSError(
+                        f"recorded file out of step: record {self.at} of {where} holds "
+                        f"a character value of another length than {width}"
+                    )
+                values.append(data[0] if count is None else np.array(data, dtype=object))
+                continue
+            element = _F_READ_DTYPES[str(dtype)]
+            values.append(element(data[0]) if count is None else np.array(data, dtype=element))
+        return (np.int32(0), *values)
+
+
+def _f_serve(unit: Any, records: Any) -> Any:
+    """A served connection of ``unit`` to ``records`` (``_FServed``); the
+    replay puts the one object in every translated module's unit table, so
+    a READ in any of them takes the next record of one file."""
+    return _FServed(int(unit), records)
+
+
+def _f_served(conn: Any) -> bool:
+    return bool(getattr(conn, "served", False))
+
+
 def _f_default_form(access: str) -> str:
     """The FORM a connection has when OPEN did not say: what the standard
     says, which is unformatted for direct and stream access and formatted
@@ -1513,9 +2185,11 @@ def _f_io_error(code: int, message: str, strict: bool, unit: Any = -1) -> tuple[
 
 def _f_close(unit: Any, status: Any = None, strict: bool = True) -> Any:
     """Fortran CLOSE. Closing a unit nothing connected is not an error."""
-    conn = _F_UNITS.pop(int(unit), None)
-    if conn is None:
+    conn = _F_UNITS.get(int(unit))
+    if conn is None or _f_served(conn):
+        # A served unit stays the recording's for the rest of the call.
         return np.int32(0)
+    _F_UNITS.pop(int(unit), None)
     if conn.partial:
         conn.handle.write("\n")
     conn.handle.close()
@@ -1538,6 +2212,8 @@ def _f_rewind(unit: Any, strict: bool = True) -> Any:
     conn = _f_connection(unit, strict)
     if conn is None:
         return np.int32(5001)
+    if _f_served(conn):
+        return np.int32(0)
     conn.handle.seek(0)
     conn.record, conn.column, conn.starts = None, 0, []
     return np.int32(0)
@@ -1548,6 +2224,8 @@ def _f_backspace(unit: Any, strict: bool = True) -> Any:
     conn = _f_connection(unit, strict)
     if conn is None:
         return np.int32(5001)
+    if _f_served(conn):
+        return np.int32(0)
     if conn.starts:
         conn.handle.seek(conn.starts.pop())
     conn.record, conn.column = None, 0
@@ -1558,9 +2236,127 @@ def _f_endfile(unit: Any, strict: bool = True) -> Any:
     conn = _f_connection(unit, strict)
     if conn is None:
         return np.int32(5001)
+    if _f_served(conn):
+        raise OSError(f"ENDFILE on unit {int(unit)}, which a recording serves")
     conn.handle.truncate()
     conn.record, conn.column = None, 0
     return np.int32(0)
+
+
+def _f_system_clock(what: str, dtype: str) -> Any:
+    """One of SYSTEM_CLOCK's three values, stored into ``dtype``: the host's
+    monotonic clock in ticks of a rate fixed per kind (milliseconds for a
+    default integer, microseconds for a wider one or a real rate), wrapped
+    at ``count_max``, the kind's largest value."""
+    import time
+
+    wide = dtype in ("int64", "float64")
+    rate = 1_000_000 if wide else 1000
+    largest = int(np.iinfo(np.int64 if dtype == "int64" else np.int32).max)
+    if what == "count_rate":
+        return float(rate) if dtype.startswith("float") else rate
+    if what == "count_max":
+        return largest
+    return time.monotonic_ns() * rate // 1_000_000_000 % (largest + 1)
+
+
+def _f_cpu_time(dtype: str) -> Any:
+    """CPU_TIME's TIME, stored into ``dtype``: the host process's CPU time
+    in seconds, the processor-dependent approximation the standard asks
+    for."""
+    import time
+
+    seconds = time.process_time()
+    return np.float32(seconds) if dtype == "float32" else seconds
+
+
+_F_MPI: dict[str, Any] = {"posted": [], "queued": [], "done": set(), "next": 0}
+"""One rank's message state (``Statements.mpi_ranks``): the receives posted
+and not yet matched, in posting order; the messages sent before a receive
+for them was posted, in sending order; the completed requests."""
+
+
+def _f_mpi_values(buf: Any, count: Any) -> Any:
+    """The first ``count`` values of a buffer, in array element order."""
+    return np.ravel(np.asarray(buf), order="F")[: int(count)].copy()
+
+
+def _f_mpi_store(buf: Any, count: Any, values: Any) -> None:
+    """``values`` into the first ``count`` elements of ``buf``, in array
+    element order, in place: the buffer is the program's array (or a view
+    of it), completed where MPI would complete it."""
+    if not isinstance(buf, np.ndarray) or buf.ndim == 0:
+        raise RuntimeError("MPI at one rank: a receive buffer that is not an array")
+    n = int(count)
+    buf[np.unravel_index(np.arange(n), buf.shape, order="F")] = values[:n]
+
+
+def _f_mpi_copy(send: Any, recv: Any, count: Any) -> Any:
+    """A reduction, gather or scatter of one rank's contribution: ``recv``
+    holds ``send``'s first ``count`` values. An array comes back filled in
+    place, a scalar as the value."""
+    if isinstance(recv, np.ndarray) and recv.ndim > 0:
+        _f_mpi_store(recv, count, _f_mpi_values(send, count))
+        return recv
+    value = _f_mpi_values(send, 1)[0]
+    return type(recv)(value) if isinstance(recv, np.generic) else value
+
+
+def _f_mpi_send(buf: Any, count: Any, peer: Any, tag: Any) -> int:
+    """A send from the rank to itself: completes the first posted receive of
+    its tag, else waits in the queue for one. A peer other than rank 0 is
+    ``MPI_PROC_NULL`` at one rank: nothing is sent. Returns the request
+    (complete: the values were taken when the call was made)."""
+    _F_MPI["next"] += 1
+    request: int = _F_MPI["next"]
+    _F_MPI["done"].add(request)
+    if int(peer) != 0:
+        return request
+    values = _f_mpi_values(buf, count)
+    for k, (posted, rbuf, rcount, rtag) in enumerate(_F_MPI["posted"]):
+        if rtag is None or tag is None or int(rtag) == int(tag):
+            del _F_MPI["posted"][k]
+            if values.size > int(rcount):
+                raise RuntimeError(
+                    "MPI at one rank: message longer than the receive (MPI_ERR_TRUNCATE)"
+                )
+            _f_mpi_store(rbuf, values.size, values)
+            _F_MPI["done"].add(posted)
+            return request
+    _F_MPI["queued"].append((tag, values))
+    return request
+
+
+def _f_mpi_irecv(buf: Any, count: Any, peer: Any, tag: Any) -> int:
+    """A receive from the rank itself: the first queued message of its tag,
+    else posted for a later send. From a peer other than 0 (``MPI_PROC_NULL``)
+    it completes at once and leaves the buffer as it was."""
+    _F_MPI["next"] += 1
+    request: int = _F_MPI["next"]
+    if int(peer) != 0:
+        _F_MPI["done"].add(request)
+        return request
+    for k, (qtag, values) in enumerate(_F_MPI["queued"]):
+        if qtag is None or tag is None or int(qtag) == int(tag):
+            del _F_MPI["queued"][k]
+            if values.size > int(count):
+                raise RuntimeError(
+                    "MPI at one rank: message longer than the receive (MPI_ERR_TRUNCATE)"
+                )
+            _f_mpi_store(buf, values.size, values)
+            _F_MPI["done"].add(request)
+            return request
+    _F_MPI["posted"].append((request, buf, count, tag))
+    return request
+
+
+def _f_mpi_wait(request: Any) -> None:
+    """MPI_WAIT: the request is complete, or no send of this rank can ever
+    complete it -- the program would deadlock, and the translation says so."""
+    if int(request) in _F_MPI["done"]:
+        _F_MPI["done"].discard(int(request))
+        return
+    raise RuntimeError(f"MPI at one rank: request {int(request)} has no matching send (deadlock)")
 
 
 def _f_flush(unit: Any, strict: bool = True) -> Any:
@@ -1569,6 +2365,47 @@ def _f_flush(unit: Any, strict: bool = True) -> Any:
         return np.int32(5001)
     conn.handle.flush()
     return np.int32(0)
+
+
+class _FDeferred(RuntimeError):
+    """A statement the translation refused in place was reached.
+
+    The in-place counterpart of the ``raise`` a whole deferred block emits:
+    the same refusal, spelled by ``_f_deferred`` so that the construct
+    around the statement keeps running and the block's dataflow stays
+    visible. Its own class rather than a subclass of the block-level
+    exception, so that a module whose every site was filled carries no
+    trace of that exception's name -- what the agent layer checks.
+    """
+
+
+_F_SIGFPE = 8
+"""SIGFPE's number (POSIX's arithmetic-exception signal; 8 on Linux, the
+BSDs and macOS). A process a signal ended reports minus its number."""
+
+
+def _f_do_step(step: Any) -> Any:
+    """The step of a DO loop whose step is a run-time value, as the processor
+    takes it.
+
+    A zero step is not a loop the standard defines (the step shall not be
+    zero), and gfortran counts the trips by dividing by the step: an integer
+    division by zero, which ends the process on SIGFPE. The translation ends
+    the same way -- a stop at the status of a process that signal ended --
+    rather than raising ``range``'s ``ValueError``, which says the
+    translation failed where the source did not."""
+    if step == 0:
+        raise SystemExit(-_F_SIGFPE)
+    return step
+
+
+def _f_deferred(reason: str, *reads: Any) -> Any:
+    """A statement the translation refused in place: an I/O statement or a
+    system call inside a construct. Raises on the path that reaches it, so
+    the construct around it runs and a run that takes this path fails
+    closed. ``reads`` are what the statement read and the call is assigned
+    to what it wrote, for the read/write gate; nothing is done with them."""
+    raise _FDeferred(reason)
 
 
 def _f_inquire(unit: Any, file: Any, what: str) -> Any:
@@ -1654,6 +2491,34 @@ def _f_print(fmt: Any, *items: Any) -> None:
     print(_f_list_write(*items) if fmt is None else _f_fmt_write(str(fmt), *items))
 
 
+def _f_log_write(unit: Any, fmt: Any = None, items: Any = None, advance: Any = "yes") -> None:
+    """A WRITE to a unit no OPEN of this translation connected, as the
+    emitter spells it under ``log_writes``. ``items`` is a thunk of the item
+    list. Standalone there is no program runtime to take the record, so it
+    is the log it always was and nothing is evaluated; a host that holds the
+    program's runtime replaces this with a transfer on
+    the program's unit."""
+    return None
+
+
+def _f_log_dropped(reason: str) -> None:
+    """A log WRITE the emitter could not spell, under ``log_writes``: nothing
+    standalone, a deferred site reached where a host takes the records."""
+    return None
+
+
+def _f_external_call(name: str, *actuals: Any, back: tuple[int, ...] = ()) -> Any:
+    """A CALL of an external subroutine the tree does not define, as the
+    emitter spells it under ``compiled_externals``: ``actuals`` are
+    ``(dtype, value)`` pairs, ``back`` the positions of the scalars whose
+    values after the call come back to their variables. Standalone there is
+    nothing to call: a deferred site where it is reached, raised as the
+    runtime's own refusals are. A host that holds the program's compiled
+    code replaces this with the call of the subroutine's
+    symbol, every actual by address."""
+    raise _FDeferred(f"call to external subroutine {name!r}")
+
+
 def _f_write(unit: Any, fmt: Any = None, items: Any = (), advance: Any = "yes") -> Any:
     """Fortran WRITE to an external unit: the records it puts in the file.
 
@@ -1677,6 +2542,8 @@ def _f_write(unit: Any, fmt: Any = None, items: Any = (), advance: Any = "yes") 
     if conn is None:
         print(_f_list_write(*values) if fmt is None else _f_fmt_write(str(fmt), *values))
         return np.int32(0)
+    if _f_served(conn):
+        raise OSError(f"WRITE on unit {int(unit)}, which a recording serves")
     if conn.form == "unformatted":
         conn.handle.write(_f_unformatted_bytes(values))
         return np.int32(0)
@@ -1719,6 +2586,54 @@ _F_READ_DTYPES = {
 _F_REPEAT = _re.compile(r"(\d+)\*(.*)")
 """``3*1.0`` in list-directed input: three values, not one."""
 
+_F_INT_FIELD = _re.compile(r"[+-]?\d+")
+"""An integer field: digits and a sign, nothing else. ``12.5`` and ``1e3`` are
+bad values for an integer item, to Fortran as here."""
+
+_F_REAL_FIELD = _re.compile(
+    r"[+-]?(\d+\.?\d*|\.\d+)([eEdDqQ][+-]?\d+|[+-]\d+)?|[+-]?(inf(inity)?|nan)", _re.I
+)
+"""A real field as Fortran spells one: a mantissa, an optional exponent
+(``1.5d-3``, and the signed form ``1.5-3`` with the letter dropped),
+``Inf``/``NaN``. Python's own ``float`` is looser (``1_000``) and stricter
+(``1.5-3``) in ways that would make the translation disagree with the source
+on the same text."""
+
+_F_IOSTAT_BAD_VALUE = 5010
+"""gfortran's LIBERROR_READ_VALUE, the IOSTAT= a READ sets when a field is not
+a literal of its item's type ("Bad real number in item 1 of list input").
+Positive, as the standard requires of an error condition, and the value
+libgfortran gives so a translation that tests ``ios == 5010`` agrees with the
+source compiled by the reference compiler."""
+
+
+class _FBadValue(ValueError):
+    """A field that is not a literal of the item's type.
+
+    Raised out of the value conversion so the statement can turn it into the
+    IOSTAT= it asked for; a READ without IOSTAT= lets it propagate, which is
+    the abort Fortran would have made too.
+    """
+
+
+class _FInternalHandle:
+    """A character scalar as the file an internal READ reads: one record,
+    behind the ``readline``/``tell`` an ``_FConnection`` positions itself
+    with, so the list-directed and formatted readers need no second copy."""
+
+    def __init__(self, text: str) -> None:
+        self.records = [str(text)]
+        self.at = 0
+
+    def readline(self) -> str:
+        if self.at >= len(self.records):
+            return ""
+        self.at += 1
+        return self.records[self.at - 1] + "\n"
+
+    def tell(self) -> int:
+        return self.at
+
 
 def _f_seek(conn: Any, pos: Any) -> None:
     """POS=: put the connection at the ``pos``th byte of the file, counting
@@ -1735,6 +2650,7 @@ def _f_read(
     advance: str = "yes",
     pos: Any = None,
     strict: bool = True,
+    held: Any = None,
 ) -> tuple[Any, ...]:
     """Fortran READ from a connected unit.
 
@@ -1743,9 +2659,23 @@ def _f_read(
     declared character length. Returns ``(iostat, value, ...)`` in item
     order, so the emitter unpacks the statement's item list straight out of
     it -- which is the point of translating READ at all.
+
+    ``held`` is what the items keep when the statement fails under IOSTAT=
+    (see ``_f_read_kept``).
     """
-    blanks = tuple(_f_read_blank(spec) for spec in items)
+    blanks = _f_read_kept(held, items)
     conn = _F_UNITS.get(int(unit))
+    if conn is not None and _f_served(conn):
+        taken: tuple[Any, ...] = conn.take(items, strict, blanks)
+        return taken
+    if conn is not None and conn.form == "formatted" and any(callable(c) for _d, c, _w in items):
+        # ``(a(i), i = 1, n)`` where this statement reads ``n`` itself: the
+        # count is known only once the item before it is converted, and the
+        # formatted reader lays the fields out before it converts any.
+        raise OSError(
+            f"Fortran I/O error: formatted READ on unit {int(unit)} whose item count "
+            "is an item of the same statement"
+        )
     if conn is None:
         if strict:
             raise OSError(f"Fortran I/O error: READ on unit {int(unit)}, which is not connected")
@@ -1767,14 +2697,87 @@ def _f_read(
         if strict:
             raise EOFError(f"Fortran I/O error {ios} reading unit {int(unit)}")
         return (np.int32(ios), *blanks)
+    return _f_read_records(conn, fmt, items, advance, strict, blanks, f"unit {int(unit)}")
+
+
+def _f_io_trips(lo: Any, hi: Any, st: Any = 1) -> int:
+    """The trip count of an I/O implied DO ``(x(i), i = lo, hi, st)``: the
+    number of values the item takes, as a DO counts its iterations."""
+    if int(st) == 0:
+        raise SystemExit(-_F_SIGFPE)
+    trips = int(_f_int_div(int(hi) - int(lo) + int(st), int(st)))
+    return trips if trips > 0 else 0
+
+
+def _f_read_internal(
+    text: Any,
+    fmt: Any = None,
+    items: Any = (),
+    strict: bool = True,
+    held: Any = None,
+) -> tuple[Any, ...]:
+    """Fortran READ from an internal unit: a character scalar (a variable, a
+    substring, an element of a character array) that is the one record the
+    statement reads. Returns ``(iostat, value, ...)`` as ``_f_read`` does,
+    and ``held`` means what it means there.
+
+    A character *array* unit is a file of one record per element; the
+    emitter refuses that shape rather than guessing at it here.
+    """
+    blanks = _f_read_kept(held, items)
+    conn = _FConnection(-1, None, _FInternalHandle(text), "formatted", "sequential")
+    return _f_read_records(conn, fmt, items, "yes", strict, blanks, "an internal unit")
+
+
+def _f_read_kept(held: Any, items: Any) -> tuple[Any, ...]:
+    """What the items keep when the READ that would have written them fails.
+
+    Fortran leaves an item alone when the statement ends in an error or an
+    end-of-file condition: ``fac = 1.d0; read(s, *, iostat=ios) fac`` keeps
+    the 1 when ``s`` holds no number. The emitter passes the items' current
+    values as ``held`` -- a thunk, because an item may not have a value yet
+    (a local READ is the first to define), and Python raises on the load
+    where Fortran has an undefined variable. Such an item keeps the blank
+    ``_f_read_blank`` gives it, which is as much a value as the undefined
+    one was.
+    """
+    if held is not None:
+        try:
+            kept = tuple(held())
+        except NameError:
+            kept = ()
+        if len(kept) == len(items):
+            return kept
+    return tuple(_f_read_blank(spec) for spec in items)
+
+
+def _f_read_records(
+    conn: Any, fmt: Any, items: Any, advance: Any, strict: bool, blanks: Any, where: str
+) -> tuple[Any, ...]:
+    """The formatted transfer behind ``_f_read`` and ``_f_read_internal``.
+
+    Three ways it does not complete, and the same rule for each: with
+    IOSTAT= (``strict=False``) the status comes back and the items keep what
+    they held; without it the statement raises, as the Fortran would abort.
+    End of file is ``-1`` and end of record ``-2`` (IOSTAT_END, IOSTAT_EOR);
+    a field that is not a literal of its item's type -- ``garbage`` read
+    into a real -- is ``_F_IOSTAT_BAD_VALUE``.
+    """
     spelled = "*" if fmt is None else str(fmt).strip()
-    if spelled == "*":
-        values, ios = _f_read_list(conn, items)
-    else:
-        values, ios = _f_read_formatted(conn, spelled, items, str(advance).lower() == "no")
+    try:
+        if spelled == "*":
+            values, ios = _f_read_list(conn, items)
+        else:
+            values, ios = _f_read_formatted(conn, spelled, items, str(advance).lower() == "no")
+    except _FBadValue as bad:
+        if strict:
+            raise ValueError(
+                f"Fortran I/O error {_F_IOSTAT_BAD_VALUE} reading {where}: {bad}"
+            ) from bad
+        return (np.int32(_F_IOSTAT_BAD_VALUE), *blanks)
     if ios != 0:
         if strict:
-            raise EOFError(f"Fortran I/O error {ios} reading unit {int(unit)}")
+            raise EOFError(f"Fortran I/O error {ios} reading {where}")
         return (np.int32(ios), *blanks)
     return (np.int32(0), *values)
 
@@ -1782,6 +2785,8 @@ def _f_read(
 def _f_read_blank(spec: Any) -> Any:
     """What an item keeps when the READ that would have written it failed."""
     dtype, count, _width = spec
+    if callable(count):
+        count = 0  # its extent was to come from the record the READ did not read
     if count is not None:
         if dtype == "str":
             return np.array([""] * int(count), dtype=object)
@@ -1801,6 +2806,8 @@ def _f_read_stream(conn: Any, items: Any) -> tuple[Any, int]:
     """
     values: list[Any] = []
     for dtype, count, width in items:
+        if callable(count):
+            count = count(*values)  # an implied DO bounded by an item read before it
         size = int(count) if count is not None else 1
         if dtype == "str":
             each = int(width) if width else 1
@@ -1964,12 +2971,24 @@ def _f_read_value(field: str, dtype: Any) -> Any:
     if dtype == "str":
         return field
     if dtype == "bool":
-        return np.bool_(text[:1].upper() == "T" or text[:2].upper() == ".T")
+        letter = text.lstrip(".")[:1].upper()
+        if text and letter not in ("T", "F"):
+            raise _FBadValue(f"bad logical value {text!r}")
+        return np.bool_(letter == "T")
     if not text:
         return _F_READ_DTYPES.get(dtype, np.float64)(0)
     if dtype in ("int32", "int64"):
-        return _F_READ_DTYPES[dtype](int(float(text.replace("d", "e").replace("D", "e"))))
-    return _F_READ_DTYPES.get(dtype, np.float64)(float(text.replace("d", "e").replace("D", "e")))
+        if not _F_INT_FIELD.fullmatch(text):
+            raise _FBadValue(f"bad integer {text!r}")
+        return _F_READ_DTYPES[dtype](int(text))
+    if not _F_REAL_FIELD.fullmatch(text):
+        raise _FBadValue(f"bad real number {text!r}")
+    spelled = _re.sub(r"[dDqQ]", "e", text)
+    if _F_REAL_FIELD.fullmatch(spelled) and not _re.search(r"[eE]", spelled):
+        # ``1.5-3``: the exponent with its letter dropped, which Fortran reads
+        # and Python does not.
+        spelled = _re.sub(r"(?<=\d)([+-]\d+)$", r"e\1", spelled)
+    return _F_READ_DTYPES.get(dtype, np.float64)(float(spelled))
 
 
 def _f_group(items: Any, fields: Any) -> tuple[Any, ...]:
@@ -1988,6 +3007,596 @@ def _f_group(items: Any, fields: Any) -> tuple[Any, ...]:
                 np.array(taken, dtype=object if dtype == "str" else _F_READ_DTYPES[dtype])
             )
     return tuple(grouped)
+
+
+def _f_lanes(*bounds: Any) -> Any:
+    """The iteration space of a rectangular DO nest (``recast.transform.numpy.lanes``):
+    one lane per iteration in the nest's order, the last index fastest. Each
+    index as an (n, 1) column, then the lane numbers, also a column."""
+    ranges = [np.arange(int(lo), int(hi) + 1, dtype=np.int64) for lo, hi in bounds]
+    grids = np.meshgrid(*ranges, indexing="ij")
+    columns = [g.reshape(-1, 1) for g in grids]
+    return (*columns, np.arange(columns[0].shape[0], dtype=np.int64).reshape(-1, 1))
+
+
+def _f_lane_keep(cycle: Any, lanes: Any) -> Any:
+    """The lanes an ``IF (cycle) CYCLE`` lets through, as a 1-D selector."""
+    c = np.asarray(cycle)
+    if c.ndim == 0:
+        return np.full(lanes.shape[0], not bool(c))
+    return ~np.broadcast_to(c, (lanes.shape[0], 1)).reshape(-1)
+
+
+def _f_lane_take(keep: Any, *values: Any) -> Any:
+    """Every value held per lane, cut to the lanes ``keep`` lets through; a
+    value the lanes share passes unchanged."""
+    n = keep.shape[0]
+    return tuple(
+        held[keep] if isinstance(held, np.ndarray) and held.ndim >= 2 and len(held) == n else held
+        for held in values
+    )
+
+
+def _f_lane_fold(total: Any, term: Any, lanes: Any) -> Any:
+    """``total + t1 + t2 + ...`` over the lanes, left to right: the scalar
+    loop's own order. ``np.add.accumulate`` is sequential, never pairwise."""
+    n = lanes.shape[0]
+    if n == 0:
+        return total
+    terms = np.broadcast_to(np.asarray(term), (n, 1)).reshape(-1)
+    dtype = np.result_type(np.asarray(total).dtype, terms.dtype)
+    run = np.concatenate((np.asarray([total], dtype=dtype), terms.astype(dtype)))
+    acc = np.add.accumulate(run)[-1]
+    return acc.item() if isinstance(total, (int, float)) else acc
+
+
+class _f_lane_cells:  # noqa: N801 -- spelled as the runtime's functions are
+    """The updates ``a(s) = a(s) + e`` a lane nest makes to one array, landed
+    as the scalar loop makes them: every term onto its cell in lane order, and
+    in statement order within a lane, whichever cells coincide at run time.
+    ``add`` collects one statement's terms, ``land`` folds them sequentially
+    per cell (``np.add.accumulate``, never pairwise) into the array itself."""
+
+    def __init__(self, array: Any) -> None:
+        self.array = array
+        self.parts: list[tuple[Any, Any, Any]] = []
+
+    def add(self, index: Any, term: Any, lanes: Any) -> None:
+        n = lanes.shape[0]
+        if n == 0:
+            return
+        cells = []
+        for i, extent in zip(index, self.array.shape, strict=True):
+            c = np.broadcast_to(np.asarray(i, dtype=np.int64), (n, 1)).reshape(-1)
+            if c.size and (c.min() < -extent or c.max() >= extent):
+                raise IndexError(f"index out of bounds for a dimension of size {extent}")
+            # a negative index counts from the end, as the scalar store's does
+            cells.append(np.where(c < 0, c + extent, c))
+        flat = np.ravel_multi_index(cells, self.array.shape)
+        terms = np.broadcast_to(np.asarray(term), (n, 1)).reshape(-1)
+        self.parts.append((flat, lanes.reshape(-1), terms))
+
+    def land(self) -> None:
+        if not self.parts:
+            return
+        a = self.array
+        flat = np.concatenate([p[0] for p in self.parts])
+        lane = np.concatenate([p[1] for p in self.parts])
+        stmt = np.concatenate([np.full(p[0].shape[0], k) for k, p in enumerate(self.parts)])
+        dtype = np.result_type(*[p[2].dtype for p in self.parts])
+        terms = np.concatenate([p[2].astype(dtype) for p in self.parts])
+        order = np.lexsort((stmt, lane, flat))
+        flat, terms = flat[order], terms[order]
+        self.parts = []
+        if np.result_type(a.dtype, dtype) != a.dtype:
+            # a wider term: each update rounds to the array's kind on store
+            for cell, term in zip(flat.tolist(), terms, strict=True):
+                at = np.unravel_index(cell, a.shape)
+                a[at] = a[at] + term
+            return
+        cells, start, count = np.unique(flat, return_index=True, return_counts=True)
+        for length in np.unique(count).tolist():
+            sel = count == length
+            at = np.unravel_index(cells[sel], a.shape)
+            run = np.empty((int(sel.sum()), length + 1), dtype=a.dtype)
+            run[:, 0] = a[at]
+            run[:, 1:] = terms[start[sel][:, None] + np.arange(length)]
+            a[at] = np.add.accumulate(run, axis=1)[:, -1]
+
+
+def _f_lane_note(seen: Any, value: Any, lanes: Any, row: bool) -> Any:
+    """``(lane, value)`` of the latest lane that ran an assignment: what the
+    name holds when the scalar loop ends."""
+    n = lanes.shape[0]
+    if n == 0:
+        return seen
+    lane = int(lanes[-1, 0])
+    if seen is not None and seen[0] > lane:
+        return seen
+    v = np.asarray(value)
+    if v.ndim >= 2 and v.shape[0] == n:
+        v = v[-1] if row else v[-1, 0]
+    return (lane, np.array(v, copy=True))
+
+
+def _f_lane_final(seen: Any, before: Any) -> Any:
+    """The name after the nest: the last lane's value, in the array's own
+    storage for a rank-1 array; what it held before when no lane assigned it."""
+    if seen is None:
+        return before
+    value = seen[1]
+    if isinstance(before, np.ndarray) and before.ndim >= 1:
+        before[...] = value
+        return before
+    return value.item() if np.ndim(value) == 0 else value
+
+
+def _f_lane_row(value: Any, before: Any) -> Any:
+    """A whole rank-1 assignment in a lane nest: per lane a row, or one row
+    the lanes share, at least the array's own extent."""
+    v = np.asarray(value)
+    return np.broadcast_to(v, np.broadcast_shapes(v.shape, np.shape(before)))
+
+
+def _f_lane_el(array: Any, index: Any) -> Any:
+    """``a(i)`` of a rank-1 array a lane nest holds per lane: an (n, 1) column;
+    of one the lanes share, the element."""
+    if np.ndim(array) >= 2:
+        return array[..., index : index + 1]
+    return array[index]
+
+
+_LANE_POW = np.frompyfunc(pow, 2, 1)
+
+
+def _f_lane_pow(a: Any, b: Any) -> Any:
+    """``**`` per lane with the scalar path's own ``pow`` (Python floats, libm):
+    ``np.power`` is 1 ULP off it."""
+    if _LIBM_STRICT:
+        out = _LANE_POW(a, b)
+        return out.astype(np.float64) if isinstance(out, np.ndarray) else out
+    return a**b
+
+
+_FQ: dict[str, Any] = {}
+"""The binary128 dtype and the libquadmath shim, made on first use."""
+
+_FQ_SHIM = """
+subroutine rq_{name}(n, x, y) bind(c, name='rq_{name}')
+  use iso_c_binding, only: c_int
+  integer(c_int), value :: n
+  real(16), intent(in) :: x(n)
+  {out}, intent(out) :: y(n)
+  y = {expr}
+end subroutine
+"""
+
+_FQ_UNARY = {
+    "exp": "exp(x)",
+    "log": "log(x)",
+    "log10": "log10(x)",
+    "sqrt": "sqrt(x)",
+    "sin": "sin(x)",
+    "cos": "cos(x)",
+    "tan": "tan(x)",
+    "asin": "asin(x)",
+    "acos": "acos(x)",
+    "atan": "atan(x)",
+    "sinh": "sinh(x)",
+    "cosh": "cosh(x)",
+    "tanh": "tanh(x)",
+    "erf": "erf(x)",
+    "erfc": "erfc(x)",
+    "gamma": "gamma(x)",
+    "log_gamma": "log_gamma(x)",
+}
+"""The intrinsics of one real(16) argument, as the shim computes them: by the
+gfortran runtime the Fortran calls (libquadmath's ``expq``, ``logq``, ...)."""
+
+_FQ_BINARY = {"pow": "x(1, :)**x(2, :)", "atan2": "atan2(x(1, :), x(2, :))"}
+
+_FQ_CONVERSIONS = {
+    "dble": ("real(8)", "real(x, 8)"),
+    "real4": ("real(4)", "real(x, 4)"),
+    "int4": ("integer(4)", "int(x, 4)"),
+    "int8": ("integer(8)", "int(x, 8)"),
+    "nint": ("integer(4)", "nint(x)"),
+    "nint8": ("integer(8)", "nint(x, 8)"),
+    "floor4": ("integer(4)", "floor(x)"),
+    "floor8": ("integer(8)", "floor(x, 8)"),
+    "ceiling4": ("integer(4)", "ceiling(x)"),
+    "ceiling8": ("integer(8)", "ceiling(x, 8)"),
+}
+"""A real(16) converted to another kind, as the gfortran runtime does it
+(``__trunctfdf2``, ``__fixtfsi``, ...)."""
+
+
+def _fq_dtype() -> Any:
+    """The binary128 dtype: numpy-quaddtype's, SLEEF backend.
+
+    gfortran's real(16) is IEEE binary128 (113-bit significand). NumPy's own
+    ``longdouble`` is not -- on x86-64 it is the x87 80-bit format padded to
+    16 bytes -- so it is not used. SLEEF's +, -, *, /, sqrt and comparisons
+    are correctly rounded, as gfortran's are; its storage is the 16 bytes a
+    Fortran real(16) holds, so an array of it is a view of Fortran storage."""
+    dtype = _FQ.get("dtype")
+    if dtype is None:
+        from numpy_quaddtype import QuadPrecDType
+
+        dtype = _FQ["dtype"] = QuadPrecDType("sleef")
+    return dtype
+
+
+def _fq_is(x: Any) -> bool:
+    """Whether ``x`` (a scalar or an array) holds binary128 values."""
+    return type(getattr(x, "dtype", None)).__name__ == "QuadPrecDType"
+
+
+def _fq_of_bits(bits: int) -> Any:
+    return np.frombuffer(int(bits).to_bytes(16, "little"), dtype=_fq_dtype())[0]
+
+
+def _fq_of_fraction(value: Any) -> Any:
+    """The binary128 value nearest an exact rational, ties to even, with
+    gfortran's subnormals and overflow to infinity."""
+    from fractions import Fraction
+
+    value = Fraction(value)
+    sign = 1 << 127 if value < 0 else 0
+    value = abs(value)
+    if value == 0:
+        return _fq_of_bits(sign)
+    n, d = value.numerator, value.denominator
+    e = n.bit_length() - d.bit_length()
+    if Fraction(2) ** e > value:
+        e -= 1
+    e = max(e, -16382)
+    shift = 112 - e
+    num, den = (n << shift, d) if shift >= 0 else (n, d << -shift)
+    q, r = divmod(num, den)
+    if 2 * r > den or (2 * r == den and q & 1):
+        q += 1
+    if q >= 1 << 113:
+        q >>= 1
+        e += 1
+    if e > 16383:
+        return _fq_of_bits(sign | 0x7FFF << 112)
+    if q < 1 << 112:
+        return _fq_of_bits(sign | q)
+    return _fq_of_bits(sign | (e + 16383) << 112 | (q - (1 << 112)))
+
+
+def _fq_lit(text: str) -> Any:
+    """A real literal of kind 16 (``0.1_ark``): its decimal text read once,
+    correctly rounded to binary128, as gfortran reads it -- not through a
+    double, which would keep 53 of its 113 bits."""
+    from decimal import Decimal
+
+    return _fq_of_fraction(Decimal(str(text).lower().replace("d", "e").split("_")[0]))
+
+
+def _fq(x: Any) -> Any:
+    """``x`` as binary128, exactly: an integer, a double or a binary128
+    constant of a constants file (``_FQuad``) converts without rounding, as
+    Fortran's conversion to the wider kind does; an array becomes an array
+    of the dtype."""
+    if _fq_is(x):
+        return x
+    if type(x).__name__ == "_FQuad":
+        from fractions import Fraction
+
+        sign, man, exp, _ = x.m
+        value = Fraction(man) * Fraction(2) ** exp
+        return _fq_of_fraction(-value if sign else value)
+    if isinstance(x, np.ndarray):
+        if x.dtype == object:
+            out = np.empty(x.shape, dtype=_fq_dtype())
+            for index in np.ndindex(x.shape):
+                out[index] = _fq(x[index])
+            return out
+        return x.astype(_fq_dtype())
+    if isinstance(x, (bool, np.bool_)):
+        raise TypeError("no binary128 value of a LOGICAL")
+    if isinstance(x, (int, np.integer)):
+        return _fq_of_fraction(int(x))
+    return np.asarray(float(x), dtype=np.float64).astype(_fq_dtype())[()]
+
+
+def _fq_shim() -> Any:
+    """The shim: one gfortran-compiled routine per intrinsic, so a real(16)
+    EXP, LOG, ``**`` is the gfortran runtime's own (libquadmath), bit for bit.
+    Built once per compiler into ``$TMPDIR`` (``RECAST_QUADMATH_SHIM`` names a
+    prebuilt one); the compiler is ``$FC``, else ``gfortran`` on ``PATH``."""
+    lib = _FQ.get("shim")
+    if lib is not None:
+        return lib
+    import ctypes
+    import hashlib
+    import shutil
+    import subprocess
+    import tempfile
+
+    parts = [_FQ_SHIM.format(name=n, out="real(16)", expr=e) for n, e in _FQ_UNARY.items()]
+    parts += [_FQ_SHIM.format(name=n, out=out, expr=e) for n, (out, e) in _FQ_CONVERSIONS.items()]
+    parts += [
+        _FQ_SHIM.format(name=n, out="real(16)", expr=e).replace("x(n)", "x(2, n)")
+        for n, e in _FQ_BINARY.items()
+    ]
+    source = "\n".join(parts)
+    path = os.environ.get("RECAST_QUADMATH_SHIM")
+    if not path:
+        compiler = os.environ.get("FC") or shutil.which("gfortran") or "gfortran"
+        key = hashlib.sha256((source + os.path.realpath(compiler)).encode()).hexdigest()[:16]
+        where = os.path.join(tempfile.gettempdir(), f"recast-quadmath-{key}")
+        path = os.path.join(where, "rq_shim.so")
+        if not os.path.exists(path):
+            os.makedirs(where, exist_ok=True)
+            with open(os.path.join(where, "rq_shim.f90"), "w") as handle:
+                handle.write(source)
+            built = os.path.join(where, f"rq_shim.{os.getpid()}.so")
+            subprocess.run(  # noqa: S603 -- the compiler the environment names
+                [compiler, "-O0", "-shared", "-fPIC", "rq_shim.f90", "-o", built],
+                cwd=where,
+                check=True,
+                capture_output=True,
+            )
+            os.replace(built, path)
+    lib = _FQ["shim"] = ctypes.CDLL(path)
+    return lib
+
+
+def _fq_fn(name: str, *args: Any) -> Any:
+    """A real(16) intrinsic (``exp``, ``log``, ``sqrt``, ``pow``, ``atan2``,
+    ``dble``, ``int4``, ``int8``, ``nint``) through the shim, elementwise; a
+    scalar argument gives a scalar."""
+    import ctypes
+
+    scalar = all(np.ndim(a) == 0 for a in args)
+    values = [np.asarray(_fq(a)) for a in args]
+    shape = np.broadcast_shapes(*(v.shape for v in values))
+    if len(values) == 2:
+        x = np.empty((2, *shape), dtype=_fq_dtype(), order="F")
+        x[0], x[1] = values
+        x = np.asfortranarray(x.reshape(2, -1, order="F"))
+    else:
+        x = np.asfortranarray(np.broadcast_to(values[0], shape)).ravel(order="F")
+    out = {
+        "dble": np.float64,
+        "real4": np.float32,
+        "int4": np.int32,
+        "nint": np.int32,
+        "nint8": np.int64,
+        "int8": np.int64,
+        "floor4": np.int32,
+        "floor8": np.int64,
+        "ceiling4": np.int32,
+        "ceiling8": np.int64,
+    }.get(name)
+    y = np.empty(int(np.prod(shape, dtype=np.int64)), dtype=out or _fq_dtype())
+    if y.size:
+        getattr(_fq_shim(), f"rq_{name}")(
+            ctypes.c_int(y.size), ctypes.c_void_p(x.ctypes.data), ctypes.c_void_p(y.ctypes.data)
+        )
+    y = y.reshape(shape, order="F")
+    return y[()] if scalar else y
+
+
+def _fq_real(x: Any, dtype: Any = np.float64) -> Any:
+    """A value stored into (or converted to) a narrower real: a binary128
+    one rounded as gfortran rounds it (``real(x, 8)``), anything else as it
+    was."""
+    if not _fq_is(x):
+        return x
+    return _fq_fn("real4" if np.dtype(dtype) == np.float32 else "dble", x)
+
+
+def _fq_int(x: Any, kind: Any = None) -> Any:
+    """Fortran INT of a binary128 value (truncation by the gfortran runtime),
+    not through a double first."""
+    return _fq_fn("int8" if int(kind or 4) == 8 else "int4", x)
+
+
+_F4: dict[str, Any] = {}
+"""The binary32 shim, once loaded."""
+
+_F4_UNARY = (
+    "acos",
+    "asin",
+    "atan",
+    "cos",
+    "cosh",
+    "erf",
+    "erfc",
+    "exp",
+    "gamma",
+    "log",
+    "log10",
+    "log_gamma",
+    "sin",
+    "sinh",
+    "tan",
+    "tanh",
+)
+_F4_BINARY = {"atan2": "atan2(a(i), b(i))", "pow": "a(i)**b(i)"}
+
+_F4_SHIM = """subroutine rs_{name}_{mode}(n, a, b, y) bind(c)
+  use iso_c_binding
+  integer(c_int), value :: n
+  real(c_float), intent(in) :: a(n), b(n)
+  real(c_float), intent(out) :: y(n)
+  integer :: i
+  do i = 1, n
+    y(i) = {expr}
+  end do
+end subroutine
+"""
+
+_F4_SINCOS_SHIM = """subroutine rs_sincos_{part}_{mode}(n, a, b, y) bind(c)
+  use iso_c_binding
+  interface
+    subroutine sincosf(x, s, c) bind(c, name='sincosf')
+      import :: c_float
+      real(c_float), value :: x
+      real(c_float), intent(out) :: s, c
+    end subroutine
+  end interface
+  integer(c_int), value :: n
+  real(c_float), intent(in) :: a(n), b(n)
+  real(c_float), intent(out) :: y(n)
+  real(c_float) :: s, c
+  integer :: i
+  do i = 1, n
+    call sincosf(a(i), s, c)
+    y(i) = {part_value}
+  end do
+end subroutine
+"""
+"""SIN and COS of one operand as GCC's sincos pass computes them from
+``-O1``: one ``sincosf`` call (``Statements.sincos_pairs``); glibc 2.28's
+``sincosf`` rounds the sine differently from ``sinf`` on some operands."""
+
+
+def _f4(x: Any) -> Any:
+    """``x`` as a real(4) holds it: rounded once to binary32 (an integer
+    converted, a binary64 rounded to nearest), an array to a float32 array;
+    a binary32 value as it is."""
+    if isinstance(x, np.ndarray):
+        return x if x.dtype == np.float32 else x.astype(np.float32)
+    if isinstance(x, np.float32):
+        return x
+    return np.float32(x)
+
+
+def _f4_shim() -> Any:
+    """The binary32 shim: each intrinsic as a gfortran-compiled loop, twice --
+    ``_s`` at ``-O0`` (one libm call per element: ``expf``, ``logf``, ...,
+    what a scalar reference calls) and ``_v`` at ``-O3`` (the loop gfortran
+    vectorizes, through glibc's libmvec ``_ZGVbN4v_expf`` where the C library
+    declares one, a scalar epilogue after the last full vector: what an
+    array expression of the project's ``-O3`` build computes). Built once
+    per compiler into ``$TMPDIR``; the compiler is ``$FC``, else
+    ``gfortran``; ``RECAST_F32_VECTOR_FLAGS`` replaces the ``_v`` flags
+    (``-O3 -march=...`` where the project's build names a target)."""
+    lib = _F4.get("shim")
+    if lib is not None:
+        return lib
+    import ctypes
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+
+    exprs = {n: f"{n}(a(i))" for n in _F4_UNARY}
+    exprs.update(_F4_BINARY)
+    sources = {
+        mode: "\n".join(
+            [_F4_SHIM.format(name=n, mode=mode, expr=e) for n, e in exprs.items()]
+            + [_F4_SINCOS_SHIM.format(part=p, mode=mode, part_value=p[0]) for p in ("sin", "cos")]
+        )
+        for mode in ("s", "v")
+    }
+    if sys.platform == "darwin":
+        # Apple's libm exports no ``sincosf``; the two calls it would pair
+        for part, value in (("sin", "s"), ("cos", "c")):
+            for mode in sources:
+                sources[mode] = sources[mode].replace(
+                    f"    call sincosf(a(i), s, c)\n    y(i) = {value}\n",
+                    f"    y(i) = {part}(a(i))\n",
+                )
+    vector = os.environ.get("RECAST_F32_VECTOR_FLAGS", "-O3").split()
+    compiler = os.environ.get("FC") or shutil.which("gfortran") or "gfortran"
+    key = hashlib.sha256(
+        (sources["s"] + " ".join(vector) + os.path.realpath(compiler)).encode()
+    ).hexdigest()[:16]
+    where = os.path.join(tempfile.gettempdir(), f"recast-binary32-{key}")
+    path = os.path.join(where, "rs_shim.so")
+    if not os.path.exists(path):
+        os.makedirs(where, exist_ok=True)
+        flags = {"s": ["-O0"], "v": [*vector, "-ffp-contract=off"]}
+        for mode, source in sources.items():
+            with open(os.path.join(where, f"rs_{mode}.f90"), "w") as handle:
+                handle.write(source)
+            subprocess.run(  # noqa: S603 -- the compiler the environment names
+                [compiler, *flags[mode], "-fPIC", "-c", f"rs_{mode}.f90", "-o", f"rs_{mode}.o"],
+                cwd=where,
+                check=True,
+                capture_output=True,
+            )
+        built = os.path.join(where, f"rs_shim.{os.getpid()}.so")
+        subprocess.run(  # noqa: S603
+            [compiler, "-shared", "rs_s.o", "rs_v.o", "-o", built],
+            cwd=where,
+            check=True,
+            capture_output=True,
+        )
+        os.replace(built, path)
+    lib = _F4["shim"] = ctypes.CDLL(path)
+    return lib
+
+
+def _f4_fn(name: str, *args: Any, at: Any = None, vector: Any = None) -> Any:
+    """A real(4) intrinsic (``exp``, ``log``, ``sin``, ``atan2``, ``**``, ...)
+    as gfortran computes it.
+
+    ``at = (k, trips)``: iteration ``k`` (from 0) of a loop of ``trips`` the
+    compiler vectorized -- libmvec's lane where the iteration is in a full
+    vector (``RECAST_F32_VECTOR_LANES``, 4: SSE), libm's scalar routine in
+    the epilogue. Each lane of a libmvec routine depends on its own operand
+    only, so the scalar is computed in a vector of copies of itself.
+    ``vector``: whether an array argument's statement was vectorized; where
+    no report says (``None``), an array is the vectorized loop over its first
+    dimension, column by column (the scalarizer's innermost loop), each
+    column from its first element, and a scalar is libm's routine."""
+    import ctypes
+
+    scalar = all(np.ndim(a) == 0 for a in args)
+    values = [np.asarray(_f4(a)) for a in args]
+    shape = np.broadcast_shapes(*(v.shape for v in values))
+    lanes = int(os.environ.get("RECAST_F32_VECTOR_LANES", "4"))
+    if scalar and at is not None:
+        k, trips = int(at[0]), int(at[1])
+        if k < trips - trips % lanes:
+            packed = [np.full(lanes, v, dtype=np.float32) for v in values]
+            y = np.empty(lanes, dtype=np.float32)
+            getattr(_f4_shim(), f"rs_{name}_v")(
+                ctypes.c_int(lanes),
+                ctypes.c_void_p(packed[0].ctypes.data),
+                ctypes.c_void_p(packed[-1].ctypes.data),
+                ctypes.c_void_p(y.ctypes.data),
+            )
+            return y[0]
+    a = np.asfortranarray(np.broadcast_to(values[0], shape), dtype=np.float32)
+    b = np.asfortranarray(np.broadcast_to(values[-1], shape), dtype=np.float32)
+    y = np.empty(shape, dtype=np.float32, order="F")
+    if y.size:
+        vectorized = not scalar if vector is None else bool(vector) and not scalar
+        rows = int(shape[0]) if vectorized else int(y.size)
+        routine = getattr(_f4_shim(), f"rs_{name}_{'v' if vectorized else 's'}")
+        a2, b2 = a.reshape((rows, -1), order="F"), b.reshape((rows, -1), order="F")
+        y2 = y.reshape((rows, -1), order="F")
+        for column in range(y2.shape[1]):
+            routine(
+                ctypes.c_int(rows),
+                ctypes.c_void_p(a2[:, column].ctypes.data),
+                ctypes.c_void_p(b2[:, column].ctypes.data),
+                ctypes.c_void_p(y2[:, column].ctypes.data),
+            )
+    return y[()] if scalar else y
+
+
+def _f_lane_sum(a: Any) -> Any:
+    """SUM of a rank-1 array a lane nest holds per lane: per lane, in element
+    order from zero, as ``_f_vsum`` sums one row."""
+    arr = np.asarray(a)
+    if arr.ndim < 2:
+        return _f_vsum(a)
+    if _LIBM_STRICT:
+        out = np.zeros((*arr.shape[:-1], 1), dtype=arr.dtype)
+        for i in range(arr.shape[-1]):
+            out = out + arr[..., i : i + 1]
+        return out
+    return np.sum(arr, axis=-1, keepdims=True)
 
 
 def emit() -> str:

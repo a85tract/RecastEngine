@@ -74,20 +74,23 @@ def is_default_real(text: str) -> bool:
     return "_" not in text and "d" not in text.lower()
 
 
-def canon_name(text: str, is_real: bool) -> str:
+def canon_name(text: str, is_real: bool, default_real: str = "float32") -> str:
     """Deterministic constant name for a literal.
 
     Derived from the literal's own digits, so the same number hoisted from two
     different routines lands on one name and one definition. ``F_`` for reals,
-    ``F32_`` for reals written in the default kind (a different value; see
-    ``is_default_real``), ``I_`` for integers, ``P`` for the point, ``M`` for
-    a minus.
+    ``F32_`` for reals written in the default kind while that kind is single
+    (a different value; see ``is_default_real``), ``I_`` for integers, ``P``
+    for the point, ``M`` for a minus. Under a build whose default real is
+    double (``default_real == "float64"``) an unsuffixed literal is the
+    double it spells, and is named as one.
     """
     t = strip_kind(text).lower().replace("d", "e")
     t = t.replace(".", "P").replace("+", "").replace("-", "M").replace("e", "E")
     if not is_real:
         return f"I_{t}"
-    return f"{'F32' if is_default_real(text) else 'F'}_{t}"
+    single = is_default_real(text) and default_real != "float64"
+    return f"{'F32' if single else 'F'}_{t}"
 
 
 def is_whitelisted(text: str, is_real: bool) -> bool:
@@ -139,15 +142,19 @@ INTRINSICS = frozenset(
     {
         "abs",
         "acos",
+        "aint",
+        "anint",
         "asin",
         "atan",
         "atan2",
+        "ceiling",
         "cos",
         "dble",
         "digits",
         "epsilon",
         "exp",
         "float",
+        "floor",
         "huge",
         "int",
         "log",
@@ -194,7 +201,10 @@ class Kinds:
         try:
             return literal_kind(text, self.kind_map)
         except UnsupportedExpression:
-            return None
+            # A binary128 literal (``1.0_ark``, ``ark`` gfortran's kind 16):
+            # a width the token fold carries as its own value (``_storage``).
+            suffix = text.split("_", 1)[1].strip().lower() if "_" in text else ""
+            return "float128" if self.kind_map.get(suffix) == "float128" else None
 
     def kind_argument(self, token: str) -> str | None:
         """The dtype a trailing kind argument names, or ``None`` when the
@@ -276,14 +286,6 @@ def _argument_tokens(
 
 
 _KIND_INQUIRIES = frozenset({"digits", "epsilon", "huge", "tiny"})
-"""Inquiries whose argument contributes its kind and no value.
-
-``digits`` is one as much as the other three: DIGITS of a real is its
-mantissa's width, of an integer its magnitude's, and nothing about the value
-passed. It was classified as an ordinary call over its argument, so the
-renderer spelled it by the call's promoted dtype and answered the double's
-53 for ``digits(0)`` (FNP-D0046) as it did for a single."""
-
 _INQUIRY_KINDS = {
     "digits": frozenset({"float32", "float64", "int32", "int64"}),
     "epsilon": frozenset({"float32", "float64"}),
@@ -292,6 +294,12 @@ _INQUIRY_KINDS = {
 }
 """The kinds each inquiry has an answer for: EPSILON and TINY are defined
 for reals only; HUGE and DIGITS for integers too."""
+
+
+_ROUNDING = frozenset({"nint", "floor", "ceiling", "aint", "anint"})
+"""Calls whose result kind is their own (a trailing KIND's, or the
+argument's for AINT/ANINT without one): each its own leaf when an
+expression around it is typed."""
 
 
 def _ref_token(name: str, aliases: dict[str, str] | None, kinds: Kinds) -> dict[str, Any]:
@@ -325,7 +333,7 @@ def _leaf_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if kind in ("real", "real32", "int", "ref", "index"):
             out.append(token)
         elif kind == "call":
-            if token["v"] in CONVERSIONS or token["v"] in _KIND_INQUIRIES:
+            if token["v"] in CONVERSIONS | _KIND_INQUIRIES | _ROUNDING:
                 out.append(token)
             else:
                 for argument in token["args"]:
@@ -348,6 +356,8 @@ def _storage(tokens: list[dict[str, Any]], declared: str | None) -> str:
     leaves = _leaf_tokens(tokens)
     if declared in ("int", "bool", "str") or str(declared).startswith("complex"):
         return "int"
+    if declared == "float128" or any(leaf.get("dtype") == "float128" for leaf in leaves):
+        return _quad_storage(tokens, leaves, declared)
     unknown = [leaf for leaf in leaves if leaf.get("dtype") is None]
     lone = len(tokens) == 1 and tokens[0]["t"] in ("real", "real32", "ref", "index", "call")
     # A reference whose kind is not known (a constant a sibling translation
@@ -372,10 +382,8 @@ def _storage(tokens: list[dict[str, Any]], declared: str | None) -> str:
         if dtype == "int":
             return "int"
         if dtype == "float32" and not lone:
-            raise UnsupportedExpression(
-                "single-precision arithmetic in a double constant: the compiler folds it "
-                "in single, this fold has no single-precision arithmetic"
-            )
+            # all of it single: folded in single, then stored widened
+            return _single_fold(tokens, leaves)
         if dtype == "float32":
             return "single"
         if reals32 > 1 or (reals32 == 1 and ints):
@@ -387,13 +395,99 @@ def _storage(tokens: list[dict[str, Any]], declared: str | None) -> str:
     if declared == "float32":
         if lone:
             return "single"
-        raise UnsupportedExpression(
-            "arithmetic in a single-precision constant: the compiler folds it in single, "
-            "this fold has no single-precision arithmetic"
-        )
+        return _single_fold(tokens, leaves)
     raise UnsupportedExpression(
         f"declared kind {declared!r} is not one this fold knows the width of"
     )
+
+
+SINGLE_FOLD_CALLS = frozenset(
+    {"abs", "acos", "asin", "atan", "cos", "exp", "log", "log10", "sin", "sqrt", "tan"}
+)
+"""The intrinsics a single-precision fold spells: the compiler folds each in
+single (MPFR, correctly rounded to 24 bits); the renderer rounds the double
+value to single, which is the same number unless the exact value lies within
+2**-29 of a single's rounding boundary."""
+
+
+def _single_fold(tokens: list[dict[str, Any]], leaves: list[dict[str, Any]]) -> str:
+    """``fold32``: arithmetic in a single-precision constant, every leaf
+    single or integer. The compiler folds each operation in single; the
+    renderer evaluates the same tree in NumPy float32 (``np.float32`` leaves,
+    Python integers converted on contact, as Fortran converts them), each
+    operation rounded to single. Refused: a double or unknown leaf, an
+    intrinsic other than ``SINGLE_FOLD_CALLS`` and the conversions, and a
+    ``/`` between two integer literals (Fortran's integer division)."""
+    for leaf in leaves:
+        if leaf.get("dtype") not in ("float32", "int"):
+            what = leaf["v"] if leaf["t"] != "call" else f"{leaf['v']}(...)"
+            raise UnsupportedExpression(
+                f"{what!r} of kind {leaf.get('dtype')} in a single-precision constant"
+            )
+
+    def walk(items: list[dict[str, Any]]) -> None:
+        for at, token in enumerate(items):
+            if token["t"] == "call":
+                if token["v"] not in SINGLE_FOLD_CALLS and token["v"] not in (
+                    "real",
+                    "float",
+                ):
+                    raise UnsupportedExpression(
+                        f"intrinsic {token['v']} in a single-precision constant has no rule"
+                    )
+                for argument in token["args"]:
+                    walk(argument)
+            if token["t"] == "op" and token["v"] == "/":
+                before = items[at - 1] if at else None
+                after = items[at + 1] if at + 1 < len(items) else None
+                if (before or {}).get("t") == "int" and (after or {}).get("t") == "int":
+                    raise UnsupportedExpression("integer division in a single-precision constant")
+
+    walk(tokens)
+    return "fold32"
+
+
+QUAD_CALLS = frozenset({"atan2"})
+"""The intrinsics the binary128 fold spells (correctly rounded to 113 bits)."""
+
+
+def _quad_storage(
+    tokens: list[dict[str, Any]], leaves: list[dict[str, Any]], declared: str | None
+) -> str:
+    """``quad``: a constant whose fold meets a binary128 operand, or one
+    declared binary128. The compiler folds each such operation in binary128
+    (Fortran's promotion to the wider kind) and a double constant stores the
+    result rounded once; the renderer carries that value exactly (``_FQuad``).
+    Refused: a leaf of unknown kind, a single-precision operand (it might meet
+    another single first), an intrinsic other than ``QUAD_CALLS``, a power
+    that is not a literal integer, and any declared kind but these two."""
+    if declared not in ("float128", "float64"):
+        raise UnsupportedExpression(f"binary128 arithmetic stored as {declared!r}")
+    for leaf in leaves:
+        if leaf.get("dtype") is None or leaf.get("dtype") == "float32":
+            what = leaf["v"] if leaf["t"] != "call" else f"{leaf['v']}(...)"
+            raise UnsupportedExpression(
+                f"{what!r} of kind {leaf.get('dtype')} in binary128 arithmetic"
+            )
+
+    def walk(items: list[dict[str, Any]]) -> None:
+        for at, token in enumerate(items):
+            if token["t"] == "call":
+                if token["v"] not in QUAD_CALLS:
+                    raise UnsupportedExpression(
+                        f"intrinsic {token['v']} in binary128 arithmetic has no rule"
+                    )
+                for argument in token["args"]:
+                    walk(argument)
+            elif token["t"] in ("array", "index", "spelled"):
+                raise UnsupportedExpression(f"{token['t']} in binary128 arithmetic")
+            elif token["t"] == "op" and token["v"] == "**":
+                following = items[at + 1] if at + 1 < len(items) else None
+                if following is None or following["t"] != "int":
+                    raise UnsupportedExpression("a binary128 power that is not a literal integer")
+
+    walk(tokens)
+    return "quad"
 
 
 def _spelled_ref(name: str, aliases: dict[str, str] | None) -> str:
@@ -412,15 +506,19 @@ def _kind_selector_dtype(stripped: list[str], kinds: Kinds) -> str | None:
     """The dtype a trailing kind selector written as an inquiry names.
 
     ``kind(1.0_wp)`` is the kind of its argument; ``selected_real_kind(p)``
-    is gfortran's ``8`` for ``p >= 10`` and ``4`` otherwise. ``None`` when the
-    width cannot be placed, and the conversion is refused rather than guessed.
+    is gfortran's ``8`` for ``7 <= p <= 15`` and ``4`` below that. ``None``
+    when the width cannot be placed -- a precision past double among them
+    -- and the conversion is refused rather than guessed.
     """
     head = stripped[0].lower()
     inner = [token for token in stripped[2:-1] if token.strip()]
     if head == "selected_real_kind" and len(inner) == 3 and inner[0].lower() == "p":
         inner = inner[2:]  # the keyword form, ``selected_real_kind( p=12 )``
     if head == "selected_real_kind" and len(inner) == 1 and re.fullmatch(r"\d+", inner[0]):
-        return "float64" if int(inner[0]) >= 10 else "float32"
+        precision = int(inner[0])
+        if precision > 15:
+            return None
+        return "float64" if precision > 6 else "float32"
     if head == "kind" and len(inner) == 1:
         token = inner[0]
         if token.lower() == kinds.self_name:
@@ -432,15 +530,14 @@ def _kind_selector_dtype(stripped: list[str], kinds: Kinds) -> str | None:
 
 
 def _integer_kind(spelling: str, kinds: Kinds) -> str | None:
-    """The integer dtype a kind spelling names -- ``4``/``8``, or a kind
-    parameter the module placed as one -- or ``None``."""
+    """The INTEGER dtype a kind spelling names -- ``4``/``8``, or a kind
+    parameter the module placed (gfortran numbers kinds by bytes, so a real
+    kind's name is the integer of its width too) -- or ``None``."""
     key = spelling.strip().lower()
-    if key in ("4", "int32"):
-        return "int32"
-    if key in ("8", "int64"):
-        return "int64"
-    dtype = kinds.kind_map.get(key)
-    return dtype if dtype in ("int32", "int64") else None
+    dtype = {"4": "int32", "8": "int64"}.get(key) or kinds.kind_map.get(key)
+    return {"int32": "int32", "int64": "int64", "float32": "int32", "float64": "int64"}.get(
+        str(dtype)
+    )
 
 
 def _intrinsic_call(
@@ -552,18 +649,28 @@ def _intrinsic_call(
             if dtype is None:
                 return None, end + 1
         else:
-            dtype = "float64" if name == "dble" else "float32"
+            dtype = "float64" if name == "dble" else kinds.kind_map.get("", "float32")
         return {"t": "call", "v": name, "args": spelled, "dtype": dtype}, end + 1
     if name == "int":
         return {"t": "call", "v": name, "args": spelled, "dtype": "int"}, end + 1
-    if name == "nint":
-        # An integer, of the kind a trailing argument names and the default
-        # one without it: the renderer spells the conversion into it, and a
-        # kind it cannot place -- or one written as an inquiry -- refuses.
+    if name in ("nint", "floor", "ceiling"):
+        # An INTEGER, of the kind a trailing argument names and the default
+        # one without it -- its own leaf, not its argument's real kind. A
+        # kind this cannot place, or one written as an inquiry, refuses; so
+        # does a binary128 argument, which the renderer has no fold for.
         kind = "int32" if kind_argument is None else _integer_kind(kind_argument, kinds)
-        if kind is None or saw_kind_selector:
+        if kind is None or saw_kind_selector or _tokens_dtype(spelled[0]) == "float128":
             return None, end + 1
         return {"t": "call", "v": name, "args": spelled, "dtype": "int", "kind": kind}, end + 1
+    if name in ("aint", "anint"):
+        # A REAL of the argument's kind, or of the kind a trailing argument
+        # names; binary128 has no fold here and refuses.
+        dtype = _tokens_dtype(spelled[0]) if len(spelled) == 1 else None
+        if kind_argument is not None:
+            dtype = kinds.kind_argument(kind_argument)
+        if saw_kind_selector or dtype not in ("float32", "float64"):
+            return None, end + 1
+        return {"t": "call", "v": name, "args": spelled, "dtype": dtype}, end + 1
     return {
         "t": "call",
         "v": name,
@@ -888,11 +995,20 @@ def classify_init(
     arrays = set(array_names or ())
     e = init_expr.strip()
 
-    m = re.search(r"selected_real_kind\s*\(\s*(?:p\s*=\s*)?(\d+)", e, re.I)
+    m = re.search(
+        r"selected_real_kind\s*\(\s*(?:p\s*=\s*)?(\d+)\s*(?:,\s*(?:r\s*=\s*)?(\d+))?", e, re.I
+    )
     if m:
         # The kind value itself is referenceable at runtime (`if (kind /= r8)`).
-        # gfortran: selected_real_kind(p >= 10) -> 8, otherwise 4.
-        return "int", 8 if int(m.group(1)) >= 10 else 4
+        # gfortran: the smallest kind with the precision (and range) asked
+        # for -- single holds 6 digits and 37, double 15 and 307, the x87
+        # extended kind 10 holds 18 and 4931, binary128 (kind 16) the rest.
+        precision, range_ = int(m.group(1)), int(m.group(2)) if m.group(2) else 0
+        if precision <= 6 and range_ <= 37:
+            return "int", 4
+        if precision <= 15 and range_ <= 307:
+            return "int", 8
+        return "int", 10 if precision <= 18 and range_ <= 4931 else 16
     m = re.search(r"selected_int_kind\s*\(\s*(\d+)", e, re.I)
     if m:
         # The smallest kind holding 10**N. gfortran: N <= 4 -> 2, N <= 9 -> 4,
@@ -951,6 +1067,12 @@ def classify_init(
                 )
             if kinds.self_dtype is None and (kinds.kind_map or kinds.dtypes):
                 return "skip", f"declared kind is not one this fold knows the width of: {e}"
+            if dtype == "float128":
+                # The literal rounded once to binary128, a constant of that kind
+                # only: stored narrower it would be rounded twice.
+                if kinds.self_dtype != "float128":
+                    return "skip", f"a binary128 literal stored as {kinds.self_dtype}: {e}"
+                return "quad", m.group(1) + _normalize_real(m.group(2))
             kind = "real32" if dtype == "float32" else "real"
         else:
             kind = "real32" if is_default_real(compact) else "real"
@@ -963,7 +1085,7 @@ def classify_init(
     # ``integer, dimension(4), parameter :: side = (/1,0,1,1/)`` gets a value
     # at all -- it was being skipped as "more than literals" when every
     # element is one.
-    spelled = _array_elements(e)
+    spelled = _array_elements(e, (kinds or Kinds()).kind_map.get("", "float32"))
     if spelled is not None:
         return "expr", [{"t": "spelled", "v": spelled}]
 
@@ -992,7 +1114,71 @@ def classify_init(
     return _classify_tokens(e, compact, known_names, arrays, aliases, kinds, info)
 
 
-def _array_elements(init: str) -> str | None:
+def over_use_imported(
+    record: dict[str, Any], imported: Mapping[str, str | None], kind_map: Mapping[str, str]
+) -> dict[str, Any]:
+    """The constants record with a module parameter the extraction skipped
+    for an unknown name classified again, knowing ``imported`` (name ->
+    dtype): the parameters the module use-imports that its translation
+    defines (its ``<module>_use_constants.py``).
+
+    The frontend classifies a module's parameters over the constant modules
+    *its* stage names; the translation resolves the use-imports over the
+    constant modules the translate stage names. Where the second list is
+    the longer one, MARBL's ``dust_to_Fe = 0.035_r8 / molw_Fe * 1.0e9_r8``
+    (``molw_Fe`` use-imported from marbl_constants_mod) was a ``# SKIPPED``
+    line beside a use-constants file defining ``MOLW_FE``, and a sibling
+    reading it spelled the skipped name lower-case, an attribute nothing
+    defines (``_marbl_s.dust_to_fe``; ``_marbl_p.qp_zoo`` for marbl_pft_mod's
+    ``Qp_zoo = c1 / 117.0_r8``). Classified over the names the file it
+    imports defines, both read one table. Only a skip for an unknown name is
+    retried, in declaration order (a later parameter may be written over a
+    retried one); any other skip, and a character parameter, stays as it
+    was. A record with nothing retried is returned as it is.
+    """
+    parameters = record.get("module_parameters") or []
+    if not imported or not any(
+        p.get("kind") == "skip" and str(p.get("payload", "")).startswith("unknown name")
+        for p in parameters
+    ):
+        return record
+    known: set[str] = set(imported)
+    dtypes: dict[str, str | None] = dict(imported)
+    arrays: set[str] = set()
+    out: list[dict[str, Any]] = []
+    changed = False
+    for parameter in parameters:
+        name = str(parameter["name"]).lower()
+        retry = (
+            parameter.get("kind") == "skip"
+            and str(parameter.get("payload", "")).startswith("unknown name")
+            and parameter.get("base_type") != "CHARACTER"
+            and parameter.get("init_expr")
+        )
+        if retry:
+            info: dict[str, Any] = {}
+            kind, payload = classify_init(
+                str(parameter["init_expr"]),
+                known,
+                array_names=arrays,
+                kinds=Kinds(dict(kind_map), dtypes, name, parameter.get("dtype")),
+                info=info,
+            )
+            if kind != "skip":
+                parameter = {**parameter, "kind": kind, "payload": payload}
+                if info.get("storage"):
+                    parameter["storage"] = info["storage"]
+                changed = True
+        out.append(parameter)
+        dtypes[name] = parameter.get("dtype")
+        if parameter.get("kind") != "skip":
+            known.add(name)
+            if _holds_an_array(parameter):
+                arrays.add(name)
+    return {**record, "module_parameters": out} if changed else record
+
+
+def _array_elements(init: str, default_real: str = "float32") -> str | None:
     """A constructor of literal elements, as ``np.array([...])``, or ``None``.
 
     Both spellings, split at top-level commas so a nested call does not break
@@ -1008,9 +1194,12 @@ def _array_elements(init: str) -> str | None:
     for element in elements:
         quoted = _QUOTED.fullmatch(element)
         if quoted:
-            spelled.append(
-                f"'{quoted.group(1) if quoted.group(1) is not None else quoted.group(2)}'"
-            )
+            # A Python literal of the element's text: MARBL's (/'"', "'"/)
+            # was spelled with the apostrophe between apostrophes, an
+            # unterminated string that took the constants file -- and every
+            # unit importing marbl_utils_mod -- down at import.
+            text = quoted.group(1) if quoted.group(1) is not None else quoted.group(2)
+            spelled.append(repr(text))
             continue
         # fparser writes a negative literal as ``- 1``; the spacing is its
         # own, not the source's, and an element is a single literal or it is
@@ -1024,7 +1213,7 @@ def _array_elements(init: str) -> str | None:
         if "." in cleaned or "e" in cleaned:
             spelled.append(
                 f"np.float64(np.float32('{cleaned}'))"
-                if is_default_real(element)
+                if is_default_real(element) and default_real != "float64"
                 else f"np.float64('{cleaned}')"
             )
         else:
@@ -1159,7 +1348,11 @@ def extract(
         text = str(type_spec)
         base = text.split("(")[0].strip().upper()
         if base in ("REAL", "DOUBLE PRECISION"):
-            return declared_dtype("real", kind_spelling(text, base), kinds)
+            spelled = kind_spelling(text, base)
+            found = declared_dtype("real", spelled, kinds)
+            if found is None and spelled and kinds.get(spelled.strip().lower()) == "float128":
+                return "float128"  # binary128: the quad fold's (``_quad_storage``)
+            return found
         if base == "INTEGER":
             return "int"
         if base == "LOGICAL":
@@ -1255,7 +1448,7 @@ def extract(
     hoisted: dict[str, dict[str, Any]] = {}
 
     def hoist(text: str, is_real: bool, location: str, subprogram: str) -> None:
-        cname = canon_name(text, is_real)
+        cname = canon_name(text, is_real, kind_map.get("", "float32"))
         entry = hoisted.setdefault(
             cname,
             {
@@ -1341,6 +1534,16 @@ def extract(
                 local_type_spec, attr_list, _ = decl.children
                 attrs = [str(a).upper() for a in (attr_list.children if attr_list else [])]
                 if "PARAMETER" not in attrs:
+                    # An initialised local *array* (``dimension(10,4)::qw=
+                    # reshape((/.../),(/10,4/))``) is rendered from its
+                    # initializer the way a parameter is, parse path
+                    # included, so its literals need the same names.
+                    dimensioned = any(a.startswith("DIMENSION") for a in attrs)
+                    for ent in walk(decl, f03.Entity_Decl):
+                        if ent.children[3] is not None and (
+                            dimensioned or ent.children[1] is not None
+                        ):
+                            _hoist_initializer(ent.children[3].children[1], sname, hoist)
                     continue
                 l_dtype = dtype_of_decl(local_type_spec, local_kind_map)
                 for ent in walk(decl, f03.Entity_Decl):

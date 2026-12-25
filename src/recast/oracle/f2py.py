@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,6 +45,7 @@ from typing import Any
 from recast import references
 from recast.errors import ConfigError, OracleUnavailable, RecastError
 from recast.fortran.intrinsics import ALL as INTRINSICS
+from recast.fortran.tree import MODULE_DEFINITION, sources
 from recast.model import Facts, OracleRef, Unit
 from recast.plugins.executor import Executor, Job
 from recast.plugins.oracle import Oracle
@@ -52,6 +55,9 @@ __all__ = [
     "derived_components",
     "factory",
     "flattened_dummies",
+    "module_extent_variables",
+    "module_extents",
+    "stub_sources",
     "unspellable",
     "wrappers_for",
 ]
@@ -82,6 +88,48 @@ A character dummy given ``0`` is a type error the compiler rejects
 ("Cannot convert INTEGER(4) to CHARACTER(128)"), which cost every module
 with a character output its whole reference.
 """
+
+WIDEN_DEFAULT_REAL = ("-fdefault-real-8", "-freal-4-real-8")
+"""The gfortran flags that make a bare ``real`` a double."""
+
+
+def reference_flags(facts: Facts, config: dict[str, Any]) -> str:
+    """The flags the reference is compiled with: the operator's ``fflags``,
+    made to agree with the default real kind the frontend typed the unit
+    under (its ``default_real`` setting, the ``""`` entry of the recorded
+    kind assumptions).
+
+    A frontend that typed a bare ``real`` as double gets ``-fdefault-real-8
+    -fdefault-double-8`` added when the flags lack them, so the reference
+    rounds where the translation and its constants do. Flags that widen the
+    default real under a frontend that typed it single are refused: the
+    wrapper would declare ``real(4)`` dummies for a library compiled with
+    ``real(8)`` ones and every number through them would be garbage the
+    gate could not name. One setting, three readers.
+    """
+    flags = str(config.get("fflags", DEFAULT_FLAGS))
+    given = shlex.split(flags)
+    widened = any(flag in WIDEN_DEFAULT_REAL for flag in given)
+    frontend_config = facts.provenance.get("frontend_config") or {}
+    assumed = {
+        str(k).lower(): v for k, v in (frontend_config.get("kind_assumptions") or {}).items()
+    }
+    if assumed.get("") == "float64":
+        if not widened:
+            flags = f"{flags} -fdefault-real-8"
+        if "-fdefault-double-8" not in given:
+            # Without it ``-fdefault-real-8`` makes DOUBLE PRECISION a
+            # sixteen-byte real; the frontend typed it float64.
+            flags = f"{flags} -fdefault-double-8"
+        return flags
+    if widened:
+        raise ConfigError(
+            f"{facts.unit}: fflags {flags!r} compile the default REAL as double precision, "
+            'but the frontend typed a bare real as single; set default_real: "float64" on '
+            "the fortran stage so the translation, its constants and the reference agree"
+        )
+    return flags
+
 
 DEFAULT_FLAGS = "-O1 -fno-fast-math -ffp-contract=off -fcheck=bounds"
 """Conservative by default. The reference must round the way the production
@@ -453,6 +501,101 @@ def _hide(
                 hidden.append(token)
 
 
+_EXTENT_TOKEN = re.compile(r"([A-Za-z_]\w*)\s*(\(?)")
+"""A name in a declared extent, and whether it is called."""
+
+
+def _free_extent_names(
+    argument: dict[str, Any], argument_names: list[str], parameters: dict[str, int] | None
+) -> list[str]:
+    """The names an argument's declared extents use that are neither an
+    argument, a wrapper parameter, nor an intrinsic call -- in the source's
+    own spelling, first use first."""
+    known = {name.lower() for name in argument_names} | {
+        name.lower() for name in (parameters or {})
+    }
+    free: list[str] = []
+    for dim in argument.get("dims") or ():
+        for bound in (dim.get("lb"), dim.get("ub")):
+            for token, call in _EXTENT_TOKEN.findall(str(bound or "")):
+                lowered = token.lower()
+                if call and lowered in INTRINSICS:
+                    continue
+                if lowered not in known and lowered not in {n.lower() for n in free}:
+                    free.append(token)
+    return free
+
+
+def module_extent_variables(facts: Facts) -> dict[str, dict[str, Any]]:
+    """Local name -> the integer scalar module variable it names, for every
+    such variable of a module this unit ``use``s (``Facts.provenance
+    ['companions']``, honouring the ``only`` list and any rename).
+
+    What ``wrappers_for`` can spell a dummy's extent with when the extent
+    names module state rather than an argument or a parameter: WW3's
+    ``A(NSPEC)`` over ``use w3gdatmd, only: nspec``. ``pointer`` says the
+    variable has to be allocated before it is assigned.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    for companion in facts.provenance.get("companions") or []:
+        if not isinstance(companion, dict):
+            continue
+        record = companion.get("record") or {}
+        module = str(companion.get("module", "")).lower()
+        only = companion.get("only")
+        visible = None if only is None else {str(n).lower() for n in only}
+        renames = {
+            str(remote).lower(): str(local).lower()
+            for local, remote in (companion.get("renames") or {}).items()
+        }
+        for state in record.get("module_state") or ():
+            if state.get("dims") or str(state.get("fortran_type", "")).upper() != "INTEGER":
+                continue
+            remote = str(state["name"]).lower()
+            local = renames.get(remote, remote)
+            if visible is not None and local not in visible:
+                continue
+            found.setdefault(
+                local,
+                {"module": module, "name": remote, "pointer": bool(state.get("pointer"))},
+            )
+    return found
+
+
+def module_extents(
+    record: dict[str, Any],
+    subprograms: list[str],
+    parameters: dict[str, int] | None = None,
+    module_variables: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, dict[str, str]]]:
+    """``{subprogram: {extent: {"module", "name"}}}`` -- the extents each
+    wrapper takes as a hidden dummy and stores into a module variable
+    before the call. The verifier reads this off the oracle's handle to
+    give the candidate's stand-in the same value (the extent the arrays
+    were drawn with), so both sides compute over one extent.
+    """
+    table = {s["name"]: s for s in record["subprograms"]}
+    variables = module_variables or {}
+    bound: dict[str, dict[str, dict[str, str]]] = {}
+    for name in subprograms:
+        sub = table.get(name)
+        if sub is None:
+            continue
+        arguments = [a for a in sub["args"] if not a.get("optional")]
+        argument_names = [a["name"] for a in arguments]
+        entries: dict[str, dict[str, str]] = {}
+        for argument in arguments:
+            for token in _free_extent_names(argument, argument_names, parameters):
+                variable = variables.get(token.lower())
+                if variable is not None:
+                    entries.setdefault(
+                        token.lower(), {"module": variable["module"], "name": variable["name"]}
+                    )
+        if entries:
+            bound[name] = entries
+    return bound
+
+
 def _allocatable_shim(
     argument: dict[str, Any], spelled: str
 ) -> tuple[str, list[str], list[str], list[str]]:
@@ -651,14 +794,22 @@ def unexercisable(subprogram: dict[str, Any]) -> str | None:
         if argument.get("optional"):
             continue  # dropped from both calls, so it decides nothing here
         if str(argument["dtype"]) == "str":
-            if argument.get("path") == "created":
-                continue
             if argument.get("path") == "existing":
                 return (
                     f"{argument['name']}: names a file the body opens STATUS='OLD', "
                     "which no generated draw can put there"
                 )
-            return f"{argument['name']}: character dummy, fixed at len=128 by the wrapper"
+            if argument.get("path") == "built":
+                return (
+                    f"{argument['name']}: the body opens a file under a name built from it, "
+                    "which no generated draw can place"
+                )
+            if argument.get("dims"):
+                return f"{argument['name']}: character array dummy, no generated draw for one"
+            # A character scalar is exercisable: the harness draws it at the
+            # callee's declared width (or the wrapper's, for ``len=*``) and
+            # compares what comes back as bytes (``recast.verify.bitexact``).
+            continue
         if (
             argument.get("allocatable")
             and argument.get("dims")
@@ -675,8 +826,6 @@ def unexercisable(subprogram: dict[str, Any]) -> str | None:
                 "requires the compiler's native LOGICAL element size, which this harness's "
                 "1-byte bool draw does not provide"
             )
-    if subprogram["kind"] == "function" and str(subprogram.get("result_dtype")) == "str":
-        return "character result, fixed at len=128 by the wrapper"
     if subprogram["kind"] == "function":
         outs_required = [
             argument["name"]
@@ -706,20 +855,96 @@ this only ever *suppresses* a stub, so a name too many costs a build the
 diagnosis it already gives today, and a name too few costs a duplicate symbol."""
 
 
-def build_records(facts: Facts) -> list[dict[str, Any]]:
+def build_records(facts: Facts, config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Every interface record the reference build compiles from source.
 
     The unit's own, its companions', and the companions' own dependencies --
     the same three groups ``companion_sources`` hands the compiler, because
-    the question here is what that build defines.
+    the question here is what that build defines -- less what the build
+    leaves out, which ``linked_companions`` decides from ``config``.
     """
     records = [facts.interface]
+    linked = linked_companions(facts, config or {})
     for group in ("companions", "companion_dependencies"):
         for entry in facts.provenance.get(group) or []:
             record = entry.get("record") if isinstance(entry, dict) else None
-            if isinstance(record, dict) and record.get("subprograms") is not None:
-                records.append(record)
+            if not isinstance(record, dict) or record.get("subprograms") is None:
+                continue
+            if str(entry.get("module", "")).lower() not in linked:
+                continue
+            records.append(record)
     return records
+
+
+def linked_companions(facts: Facts, config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The provenance entries (``companions`` and ``companion_dependencies``,
+    by module name) the reference build reaches from the unit's own record.
+
+    The frontend's closure follows every ``use`` and every call into a file
+    of bare externals, because the translation binds all of them. The build
+    compiles less. A bare file whose procedures an ``extra_sources`` file
+    defines is the operator's to supply and is left out
+    (``bare_companion_sources``) -- and a module that only such a file
+    reaches is no part of this build either. Compiled in regardless, its
+    own calls into a library the build does not link leave the extension
+    with an undefined symbol, and the *import* fails for a unit that never
+    goes near it: CARMA's ``planck`` lost its reference to ``zgesv_`` in
+    ``fractal_meanfield_mod``, used by nothing but the stubbed ``mie.f90``.
+
+    The walk starts at the unit's record and crosses a ``use`` to the
+    module's entry, and a call to the bare entry that defines the callee;
+    a bare entry the extras supply is not entered. A module a ``use`` names
+    without an entry (the flat oracle hands facts with no companions) ends
+    the walk there: its closure is in the static library already.
+    """
+    entries: dict[str, dict[str, Any]] = {}
+    for group in ("companions", "companion_dependencies"):
+        for entry in facts.provenance.get(group) or []:
+            if isinstance(entry, dict) and isinstance(entry.get("record"), dict):
+                entries.setdefault(str(entry.get("module", "")).lower(), entry)
+    supplied = procedures_defined(_extra_sources(config))
+    defines: dict[str, str] = {}
+    left_out: set[str] = set()
+    for module, entry in entries.items():
+        record = entry["record"]
+        if record.get("is_module", True):
+            continue
+        defined = {str(s["name"]).lower() for s in record.get("subprograms") or ()}
+        if defined & supplied:
+            left_out.add(module)
+            continue
+        for name in defined:
+            defines.setdefault(name, module)
+    linked: dict[str, dict[str, Any]] = {}
+    pending: list[dict[str, Any]] = [facts.interface]
+    while pending:
+        record = pending.pop()
+        reached: list[str] = []
+        for statement in record.get("use_statements") or ():
+            match = USE.match(str(statement).strip())
+            if match:
+                reached.append(match.group(1).lower())
+        for subprogram in record.get("subprograms") or ():
+            for called in subprogram.get("external_calls") or ():
+                target = defines.get(str(called).lower())
+                if target is not None:
+                    reached.append(target)
+        for module in reached:
+            if module in linked or module not in entries or module in left_out:
+                continue
+            linked[module] = entries[module]
+            pending.append(entries[module]["record"])
+    return linked
+
+
+def linked_companion_sources(facts: Facts, root: Path, config: dict[str, Any]) -> set[Path]:
+    """The source files of ``linked_companions``."""
+    root = _resolved_root(root)
+    return {
+        _source_under_root(root, entry.get("source"), label=f"companion {module} source")
+        for module, entry in linked_companions(facts, config).items()
+        if entry.get("source")
+    }
 
 
 def undefined_externals(records: list[dict[str, Any]], extras: list[Path]) -> list[str]:
@@ -765,16 +990,71 @@ def undefined_externals(records: list[dict[str, Any]], extras: list[Path]) -> li
                 for name in subprogram.get("external_calls") or ()
                 if str(name).lower() in references.SUPPORTED
             }
-    for extra in extras:
+    defined |= procedures_defined(extras)
+    return sorted(declared - defined)
+
+
+def procedures_defined(paths: list[Path]) -> set[str]:
+    """The procedure names these files define, by text (``SUBPROGRAM_DEFINITION``
+    outside interface blocks); a file that cannot be read defines nothing."""
+    defined: set[str] = set()
+    for path in paths:
         try:
-            text = extra.read_text(errors="replace")
+            text = path.read_text(errors="replace")
         except OSError:
             continue
         defined |= {
             match.group(1).lower()
             for match in SUBPROGRAM_DEFINITION.finditer(INTERFACE_BLOCK.sub("", text))
         }
-    return sorted(declared - defined)
+    return defined
+
+
+def bare_companion_sources(facts: Facts, root: Path, config: dict[str, Any]) -> list[Path]:
+    """The files of bare externals this unit's build links, in the order
+    ``companion_sources`` gives them.
+
+    A file of bare subprograms the frontend read as a synthetic module
+    (``is_module`` false on its record) is a companion like any other when
+    the unit calls into it, and the reference compiles it as it is: the
+    procedures are the externals the link resolves by name. One rule keeps
+    the operator in charge, the same rule ``reference_sources`` applies to
+    a module: a procedure an ``extra_sources`` file defines is the
+    operator's to supply, and the tree's bare file that defines it too is
+    left out -- or the build would define the symbol twice. A bare file
+    the build reaches only through one it leaves out is left out with it
+    (``linked_companions``).
+    """
+    root = _resolved_root(root)
+    bare: set[Path] = set()
+    for companion in linked_companions(facts, config).values():
+        record = companion.get("record") or {}
+        if record.get("is_module", True) or not companion.get("source"):
+            continue
+        bare.add(_source_under_root(root, companion["source"], label="companion source"))
+    ordered = companion_sources(facts, root)
+    return [path for path in ordered if path in bare]
+
+
+def supplied_bare_sources(facts: Facts, root: Path, config: dict[str, Any]) -> set[Path]:
+    """The bare companions ``bare_companion_sources`` leaves out: the tree's
+    files whose procedures an ``extra_sources`` file defines."""
+    root = _resolved_root(root)
+    kept = set(bare_companion_sources(facts, root, config))
+    out: set[Path] = set()
+    for group in ("companions", "companion_dependencies"):
+        for companion in facts.provenance.get(group) or []:
+            if not isinstance(companion, dict):
+                continue
+            record = companion.get("record") or {}
+            if not isinstance(record, dict) or record.get("is_module", True):
+                continue
+            if not companion.get("source"):
+                continue
+            path = _source_under_root(root, companion["source"], label="companion source")
+            if path not in kept:
+                out.add(path)
+    return out
 
 
 reaching = references.reaching
@@ -838,6 +1118,7 @@ def unspellable(
     *,
     parameters: dict[str, Any] | None = None,
     dims_override: dict[str, str] | None = None,
+    module_variables: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Subprogram name -> why ``wrappers_for`` cannot write its wrapper.
 
@@ -860,7 +1141,13 @@ def unspellable(
     refused: dict[str, str] = {}
     for name in names:
         try:
-            wrappers_for(record, [name], parameters=parameters, dims_override=dims_override)
+            wrappers_for(
+                record,
+                [name],
+                parameters=parameters,
+                dims_override=dims_override,
+                module_variables=module_variables,
+            )
         except ConfigError as error:
             reason = str(error)
             prefix = f"{name}: "
@@ -883,11 +1170,15 @@ def wrappers_for(
     subprograms: list[str],
     parameters: dict[str, int] | None = None,
     dims_override: dict[str, str] | None = None,
+    module_variables: dict[str, dict[str, Any]] | None = None,
+    prefix: str = "w_",
 ) -> tuple[str, list[str]]:
     """Flat wrapper subroutines for the named subprograms of one module.
 
     Returns the wrapper source text and the wrapper names, one ``w_<name>``
-    per subprogram. Optional arguments are dropped -- the translation spells
+    per subprogram (``prefix`` spells the ``w_``: the module-state mirror
+    wraps another module's init routine in the same file under a name that
+    cannot collide). Optional arguments are dropped -- the translation spells
     them as keyword sentinels and the differential compares the required
     surface; a specific procedure of a generic is called through the generic
     name, because the specifics are private.
@@ -898,6 +1189,16 @@ def wrappers_for(
     ``gen_wrapper --local-params``). A file of bare subprograms gets no
     ``use`` line at all: the callee is an external, and the borrowed module
     name would not compile.
+
+    ``module_variables`` (``module_extent_variables``) are the integer
+    scalar module variables the unit imports. A dummy's extent naming one
+    -- WW3's ``A(NSPEC)`` -- becomes a hidden integer dummy, which f2py
+    infers from the array, and the wrapper stores it into the module
+    variable before the call so the callee's own reads of ``NSPEC`` see the
+    extent the caller drew. An extent naming none of an argument, a
+    parameter or such a variable is refused: written as it stands it is an
+    undeclared name, which cost every WW3 kernel its whole reference
+    (``'nspec' undeclared`` in the generated C).
     """
     generic_of = {
         specific: generic
@@ -911,10 +1212,6 @@ def wrappers_for(
     # A submodule cannot be USEd; its procedures are reached through the
     # parent module whose interface declares them (#29).
     module = record.get("submodule_of") or module
-    parameter_lines = [
-        f"  integer, parameter :: {name} = {int(value)}"
-        for name, value in (parameters or {}).items()
-    ]
     pieces = ["! Machine-generated by recast (f2py-golden oracle) -- DO NOT EDIT.", ""]
     names = []
     for name in subprograms:
@@ -922,6 +1219,17 @@ def wrappers_for(
         call_name = generic_of.get(name, name)
         arguments = [a for a in sub["args"] if not a.get("optional")]
         argument_names = [a["name"] for a in arguments]
+        # A name cannot be a dummy and a PARAMETER of the same procedure
+        # (MFC's ``s_configure_coordinate_bounds(..., num_dims, ...)``
+        # beside the tree's folded ``num_dims = 1``): inside this wrapper
+        # the dummy is the name, and the constant is declared only where
+        # no dummy of the wrapped procedure shadows it.
+        shadowed = {str(a["name"]).lower() for a in sub["args"]}
+        parameter_lines = [
+            f"  integer, parameter :: {pname} = {int(value)}"
+            for pname, value in (parameters or {}).items()
+            if pname.lower() not in shadowed
+        ]
         # What the call passes, which is the dummy's own name except where an
         # ALLOCATABLE dummy forces a local allocatable actual.
         actuals = list(argument_names)
@@ -929,6 +1237,8 @@ def wrappers_for(
         after: list[str] = []
         declarations = []
         hidden: list[str] = []
+        # Hidden extents that are module variables: set before the call.
+        bound_state: dict[str, dict[str, Any]] = {}
         converted: list[str] = []  # scalar LOGICAL INOUTs, through an integer
         # A derived-type dummy is spelled component by component: the
         # wrapper's dummies are the flat scalars, in the argument's place,
@@ -1031,15 +1341,34 @@ def wrappers_for(
                 # f2py's interface carries either alone; what it cannot carry
                 # is the mix ``(incfd, :)`` that spelling ``*`` as ``:`` made.
                 dims = "(" + ", ".join(_extent(d) for d in argument["dims"]) + ")"
+                for token in _free_extent_names(argument, argument_names, parameters):
+                    variable = (module_variables or {}).get(token.lower())
+                    if variable is None:
+                        raise ConfigError(
+                            f"{name}: argument {argument['name']!r} has extent {token!r}, "
+                            "which names neither an argument, a parameter the tree resolves "
+                            "(constant_modules, wrapper_parameters), nor an integer module "
+                            "variable of a module this unit uses; name it in wrapper_dims "
+                            "or drop the subprogram from the gate"
+                        )
+                    if token.lower() not in {h.lower() for h in hidden}:
+                        hidden.append(token)
+                        bound_state[token.lower()] = variable
             declarations.append(f"  {spelled}, intent({intent}) :: {argument['name']}{dims}")
-            if argument["dtype"] == "str" and argument.get("path"):
+            if argument["dtype"] == "str" and argument.get("path") and argument["intent"] == "IN":
                 # The wrapper's dummy is a fixed width and the callee's is
                 # ``len=*``: passed straight through, the callee would see 128
                 # characters whatever the caller wrote. TRIM restores the
                 # caller's own length, which is what the source's callers pass.
                 # Only where the harness supplies the value -- a path it draws
                 # -- because everywhere else the subprogram is ungated and the
-                # actual would be changing a wrapper nothing calls.
+                # actual would be changing a wrapper nothing calls. And only
+                # for an IN dummy: ``trim(x)`` is an expression, and gfortran
+                # rejects one as the actual for a dummy the callee defines
+                # ("Non-variable expression in variable definition context"
+                # -- Phantom's ``download_datafile(..., filepath, ierr)``, an
+                # OUT path). An OUT, INOUT or intent-less dummy gets the
+                # variable itself, at the wrapper's width.
                 actuals[argument_names.index(argument["name"])] = f"trim({argument['name']})"
             if argument.get("allocatable"):
                 actual, locals_, opening, closing = _allocatable_shim(argument, spelled)
@@ -1067,7 +1396,7 @@ def wrappers_for(
             for a in arguments
             if a["intent"] == "OUT" and a["dtype"] != "PROCEDURE" and not a.get("buffer")
         ]
-        wrapper = f"w_{name}"
+        wrapper = f"{prefix}{name}"
         names.append(wrapper)
         # A scalar LOGICAL INOUT: the integer in, the logical to the callee,
         # the integer out again. The conversions join the copies the
@@ -1080,6 +1409,16 @@ def wrappers_for(
         use_line = (
             [f"  use {module}, only: {', '.join([call_name, *used_types])}"] if is_module else []
         )
+        # The module variables the hidden extents are stored into, each
+        # under an alias so the hidden dummy keeps the source's own name.
+        by_module: dict[str, list[str]] = {}
+        for token, variable in bound_state.items():
+            alias = f"{variable['module']}__{variable['name']}"
+            by_module.setdefault(variable["module"], []).append(f"{alias} => {variable['name']}")
+            if variable.get("pointer"):
+                before.append(f"  if (.not. associated({alias})) allocate({alias})")
+            before.append(f"  {alias} = {token}")
+        use_line += [f"  use {mod}, only: {', '.join(names_)}" for mod, names_ in by_module.items()]
         external_line = [] if is_module else [f"  external {call_name}"]
         result_dims = sub.get("result_dims") or [] if sub["kind"] == "function" else []
         if result_dims:
@@ -1213,6 +1552,78 @@ def companion_sources(facts: Facts, root: Path) -> list[Path]:
     return ordered
 
 
+USE = re.compile(r"^\s*use\b\s*(?:,\s*\w+\s*)?(?:::)?\s*(\w+)", re.IGNORECASE | re.MULTILINE)
+"""A USE statement as the text scan below reads it: the module name alone."""
+
+INTRINSIC = frozenset({"iso_fortran_env", "iso_c_binding", "ieee_arithmetic", "netcdf"})
+"""Modules no source in a tree defines; a ``use`` of one names no file."""
+
+
+def _index(root: Path) -> dict[str, Path]:
+    """Module name -> the file under ``root`` that defines it (the first, in
+    the tree's fixed order, when two do)."""
+    index: dict[str, Path] = {}
+    for path in sources(root):
+        for match in MODULE_DEFINITION.finditer(path.read_text(errors="replace")):
+            index.setdefault(match.group(1).lower(), path)
+    return index
+
+
+def _modules_defined(paths: list[Path]) -> set[str]:
+    """The module names these files define, by text."""
+    defined: set[str] = set()
+    for path in paths:
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        defined |= {match.group(1).lower() for match in MODULE_DEFINITION.finditer(text)}
+    return defined
+
+
+def stub_sources(
+    source: Path, root: Path, already: list[Path], supplied: frozenset[str] = frozenset()
+) -> list[Path]:
+    """Files defining the modules ``source`` uses transitively, minus
+    ``already``, dependencies first.
+
+    Read off the text, not the frontend's records: the point is to reach
+    what the frontend left out. ``supplied`` names modules the build gets
+    from elsewhere (an operator's ``extra_sources``); the tree's own file for
+    one of those is not taken, or the build would define the module twice.
+    """
+    index = _index(root)
+    have = {p.resolve() for p in already} | {source.resolve()}
+    ordered: list[Path] = []
+    placed: set[str] = set()
+
+    def place(name: str, stack: frozenset[str]) -> None:
+        path = index.get(name)
+        if path is None or name in placed or name in stack or name in INTRINSIC or name in supplied:
+            return
+        for dep in USE.findall(path.read_text(errors="replace")):
+            place(dep.lower(), stack | {name})
+        placed.add(name)
+        if path.resolve() not in have:
+            ordered.append(path.resolve())
+
+    for dep in USE.findall(source.read_text(errors="replace")):
+        place(dep.lower(), frozenset())
+    return ordered
+
+
+def mirror_sources(facts: Facts, config: dict[str, Any], root: Path) -> list[Path]:
+    """The files a ``setup`` naming another module's routine adds to the
+    reference build (``recast.oracle.mirror.setup_sources``); none without
+    such a ``setup``."""
+    from recast.oracle.mirror import setup_sources
+
+    own = str(facts.interface.get("module", "")).lower()
+    if not own or not config.get("setup"):
+        return []
+    return setup_sources(config, own, root)
+
+
 def _log_tail(output: str, limit: int = _BUILD_LOG_TAIL_CHARS) -> str:
     """The last ``limit`` characters of ``output``, cut at a line boundary and
     saying how much came before."""
@@ -1224,6 +1635,35 @@ def _log_tail(output: str, limit: int = _BUILD_LOG_TAIL_CHARS) -> str:
     if 0 <= newline < limit // 2:
         tail = tail[newline + 1 :]
     return f"… [{len(text) - len(tail)} earlier characters of the build output omitted]\n{tail}"
+
+
+def _toolchain_cc(compiler: str, configured: object = None) -> str | None:
+    """The C compiler f2py should link the extension with, or ``None`` to
+    leave the build backend its own choice.
+
+    An operator's ``cc`` wins. Otherwise the compiler is taken from beside
+    ``fc``: a gfortran that is not the system one -- a conda toolchain's
+    ``.../bin/gfortran``, or ``x86_64-conda-linux-gnu-gfortran`` -- carries
+    its own sysroot and library search dirs, and an extension whose Fortran
+    objects the linker resolves against those while the *C* side is the
+    system ``cc`` fails in the linker script of the wrong libm ("cannot find
+    /lib64/libm.so.6", CISM). The matching ``gcc`` sits beside such a
+    gfortran, spelled the same way with ``gcc`` for ``gfortran``; when it
+    does, it is the one to link with, and when it does not, nothing here
+    guesses.
+    """
+    if configured is not None:
+        return str(configured)
+    resolved = shutil.which(compiler)
+    if resolved is None:
+        return None
+    executable = Path(resolved)
+    if "gfortran" not in executable.name:
+        return None
+    sibling = executable.with_name(executable.name.replace("gfortran", "gcc"))
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return None
 
 
 def _compiler_version(compiler: str) -> str:
@@ -1259,15 +1699,23 @@ class F2pyGoldenOracle(Oracle):
         # also makes the key validation exercise the same root boundary as the
         # materializer before it queries a compiler or creates a workspace.
         digest.update(self._main_source_digest(facts, root).encode())
-        dependencies = [*companion_sources(facts, root), *_extra_sources(config)]
+        dependencies = [*self.reference_sources(facts, root, config), *_extra_sources(config)]
         for path in sorted(dependencies, key=str):
             digest.update(str(path).encode())
             digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode())
         digest.update(_compiler_version(compiler).encode())
-        digest.update(config.get("fflags", DEFAULT_FLAGS).encode())
-        digest.update(str(sorted((config.get("wrapper_parameters") or {}).items())).encode())
+        digest.update(reference_flags(facts, config).encode())
+        digest.update(str(sorted(self._parameters(facts, config).items())).encode())
         digest.update(str(sorted((config.get("wrapper_dims") or {}).items())).encode())
+        digest.update(str(sorted(module_extent_variables(facts).items())).encode())
         digest.update(",".join(self._subprograms(facts, config)).encode())
+        # The module-state mirror: a ``setup`` naming another module's init
+        # routine adds that module's closure to the build and a wrapper for
+        # the routine to the wrapper file, and both move the key.
+        digest.update(json.dumps(config.get("setup") or [], sort_keys=True, default=str).encode())
+        for path in mirror_sources(facts, config, root):
+            digest.update(str(path).encode())
+            digest.update(hashlib.sha256(path.read_bytes()).hexdigest().encode())
         return f"f2py:{facts.interface.get('module', unit.uid)}:{digest.hexdigest()[:16]}"
 
     def _main_source(self, facts: Facts, root: Path) -> Path:
@@ -1281,6 +1729,64 @@ class F2pyGoldenOracle(Oracle):
     def _main_source_digest(self, facts: Facts, root: Path) -> str:
         """sha256 of the main source's bytes, read for the key."""
         return hashlib.sha256(self._main_source(facts, root).read_bytes()).hexdigest()
+
+    @staticmethod
+    def _parameters(facts: Facts, config: dict[str, Any]) -> dict[str, int]:
+        """The integer constants the wrapper spells as local PARAMETERs: the
+        extents the tree resolved (``Facts.extra['dim_parameters']``, from
+        ``constant_modules``) under the operator's ``wrapper_parameters``."""
+        return {
+            **((facts.extra or {}).get("dim_parameters") or {}),
+            **(config.get("wrapper_parameters") or {}),
+        }
+
+    def reference_sources(self, facts: Facts, root: Path, config: dict[str, Any]) -> list[Path]:
+        """Every tree file the reference compiles ahead of the unit's own, in
+        compile order: the companions the frontend resolved and the modules
+        it stubbed, together.
+
+        The reference is the untouched Fortran, and stubbing is a
+        candidate-side notion -- the translation answers a call into a stub
+        with ``pass``; the compiled original still needs the module. So a
+        stub module whose source is in the tree is compiled in, where it
+        falls in the closure's dependency order: after what it uses and
+        before the companion that uses it, which no "companions, then
+        extras" order could arrange (CISM's ``glimmer_log`` under thirteen
+        units, WW3's ``w3timemd`` under ``w3pro3md``). The order is one
+        topological sort over the text of the whole closure, as the flat
+        oracle already builds its library; the companions' own order stands
+        in only for a companion the text scan did not reach.
+
+        A module an ``extra_sources`` file defines is the operator's to
+        supply, and the tree's file for it is left out; so is a file of bare
+        externals whose procedures an extra source defines
+        (``bare_companion_sources``).
+        """
+        root = _resolved_root(root)
+        supplied_bare = supplied_bare_sources(facts, root, config)
+        bare = bare_companion_sources(facts, root, config)
+        # What the build reaches from the unit's own record, not everything
+        # the frontend's closure holds: a module only a left-out bare file
+        # reaches stays out with it (``linked_companions``).
+        linked = linked_companion_sources(facts, root, config)
+        companions = [
+            c
+            for c in companion_sources(facts, root)
+            if c in linked and c not in supplied_bare and c not in set(bare)
+        ]
+        source = _source_under_root(root, facts.provenance.get("source"), label="main source")
+        supplied = frozenset(_modules_defined(_extra_sources(config)))
+        closure = stub_sources(source, root, [], supplied)
+        reached = set(closure)
+        ordered = [*[c for c in companions if c not in reached], *closure]
+        # A file of bare externals is reached by no ``use``, so the text scan
+        # never places it: it goes after the closure, behind the modules it
+        # uses itself, which the scan is asked for from that file.
+        for path in bare:
+            ordered += [p for p in stub_sources(path, root, ordered, supplied) if p not in ordered]
+            if path not in ordered:
+                ordered.append(path)
+        return ordered
 
     def materialize(
         self,
@@ -1299,7 +1805,12 @@ class F2pyGoldenOracle(Oracle):
 
         root = _resolved_root(config.get("root", "."))
         source = self._main_source(facts, root)
-        companions = companion_sources(facts, root)
+        companions = self.reference_sources(facts, root, config)
+        # What the build compiles without an interface record: the stubbed
+        # modules' sources. Scanned as text below, like the extras, so a
+        # procedure one of them defines is not stubbed a second time.
+        recorded = set(companion_sources(facts, root))
+        unrecorded = [path for path in companions if path not in recorded]
         extras = _extra_sources(config)
         subprograms = self._subprograms(facts, config)
         if not subprograms:
@@ -1317,12 +1828,15 @@ class F2pyGoldenOracle(Oracle):
         # name they meant, and refusing it loudly is the answer to "wrap it
         # by hand or drop the subprogram from the gate".
         refused: dict[str, str] = {}
+        parameters = self._parameters(facts, config)
+        module_variables = module_extent_variables(facts)
         if not config.get("subprograms"):
             refused = unspellable(
                 facts.interface,
                 subprograms,
-                parameters=config.get("wrapper_parameters"),
+                parameters=parameters,
                 dims_override=config.get("wrapper_dims"),
+                module_variables=module_variables,
             )
             subprograms = [name for name in subprograms if name not in refused]
             if not subprograms:
@@ -1333,9 +1847,19 @@ class F2pyGoldenOracle(Oracle):
         wrapper_text, wrapper_names = wrappers_for(
             facts.interface,
             subprograms,
-            parameters=config.get("wrapper_parameters"),
+            parameters=parameters,
             dims_override=config.get("wrapper_dims"),
+            module_variables=module_variables,
         )
+        # The module-state mirror (``recast.oracle.mirror``): getters for the
+        # storage of every subprogram-less companion, and a wrapper for each
+        # ``setup`` routine of another module, in the same wrapper file.
+        from recast.oracle.mirror import mirror_plan
+
+        mirror = mirror_plan(facts, config, root, companions=config.get("mirror_companions"))
+        wrapper_text += mirror.wrapper_text
+        unit_wrapper_names = list(wrapper_names)
+        wrapper_names = [*wrapper_names, *mirror.wrapper_names]
         # ``only:`` names the wrappers to build -- and drops f2py's own
         # ``__user__routines`` module with them, leaving the generated C
         # referring to a call-back type nothing declared. The wrapper file
@@ -1344,19 +1868,30 @@ class F2pyGoldenOracle(Oracle):
         selection = [] if "!f2py" in wrapper_text else ["only:", *wrapper_names, ":"]
 
         compiler = config.get("fc", "gfortran")
+        c_compiler = _toolchain_cc(compiler, config.get("cc"))
         module_name = f"ref_{facts.interface['module']}"
         # Companions first, then whatever the operator added, then the unit's
         # own source: gfortran compiles in argument order and a ``use`` of a
-        # module later in the list is a fatal "cannot open module file".
+        # module later in the list is a fatal "cannot open module file". The
+        # setup modules' closure last: an init routine writes the siblings
+        # the unit reads, so it may use anything before it (a subclass whose
+        # library already holds it says so with ``mirror_sources_compiled``).
         original_sources = [*companions, *extras, source]
+        if not config.get("mirror_sources_compiled"):
+            have = {p.resolve() for p in original_sources}
+            added = [p for p in mirror.sources if p.resolve() not in have]
+            # After the companions and ahead of the extra sources: an extra
+            # file (a bare-subroutine table file the init routine calls)
+            # ``use``s the storage modules the setup closure brings.
+            original_sources = [*companions, *added, *extras, source]
         stage = Path(tempfile.mkdtemp(prefix="f2py-stage-", dir=build))
         sources, wrapper, include_args = _stage_build_inputs(stage, original_sources, wrapper_text)
         # A procedure the tree declares an interface for and defines nowhere
         # is a call into a library this build does not link. Left alone, the
         # extension links with the symbol undefined and *importing* it fails,
         # which costs the module's every other subprogram its reference too.
-        records = build_records(facts)
-        unresolved = undefined_externals(records, extras)
+        records = build_records(facts, config)
+        unresolved = undefined_externals(records, [*unrecorded, *extras])
         # A few of them recast can define rather than refuse, and defines the
         # same way on the other side (``recast.references``): those are not
         # blocked, because there *is* a reference for a subprogram that
@@ -1374,11 +1909,12 @@ class F2pyGoldenOracle(Oracle):
             stub = Path("sources") / "unresolved.f90"
             (stage / stub).write_text(unresolved_stubs(missing))
             sources.append(stub.as_posix())
-        # fflags remains the operator's compiler-flags string.  Source/include
+        # fflags remains the operator's compiler-flags string, made to agree
+        # with the frontend's default real (``reference_flags``). Source/include
         # paths never join it: NumPy splits this value internally, so appending
         # an original directory here would let whitespace and flag-looking
         # path components become compiler options.
-        flags = config.get("fflags", DEFAULT_FLAGS)
+        flags = reference_flags(facts, config)
         objects = self._compile_reference(
             unit, sources, stage, build, compiler, flags, include_args, executor, config
         )
@@ -1412,6 +1948,10 @@ class F2pyGoldenOracle(Oracle):
                 "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}",
                 "FC": compiler,
                 "F90": compiler,
+                # The C compiler of the same toolchain, so the extension
+                # links against the sysroot the Fortran objects were built
+                # for (``_toolchain_cc``); meson reads ``CC``.
+                **({"CC": c_compiler} if c_compiler else {}),
             },
             timeout_s=float(config.get("build_timeout", 600)),
             label=f"f2py {module_name}",
@@ -1478,10 +2018,16 @@ class F2pyGoldenOracle(Oracle):
             key=key,
             handle={
                 "module": module,
-                "wrappers": dict(zip(subprograms, wrapper_names, strict=True)),
+                "wrappers": dict(zip(subprograms, unit_wrapper_names, strict=True)),
                 # Derived-type dummies the wrappers spell component by
                 # component; the verifier splits the candidate's the same way.
                 "flattened": flattened_dummies(facts.interface, subprograms),
+                # Extents the wrappers take hidden and store into module
+                # variables; the verifier sets the candidate's stand-in to
+                # the same value before each call.
+                "module_extents": module_extents(
+                    facts.interface, subprograms, parameters, module_variables
+                ),
                 "ungated": {
                     **{
                         s["name"]: reason
@@ -1510,6 +2056,13 @@ class F2pyGoldenOracle(Oracle):
                 "substituted": {name: references.reason(name) for name in substituted},
                 "build_dir": stage,
                 "isolation": isolation,
+                # The module-state mirror: the getters the gate reads a
+                # storage module's variables through after ``setup``, and
+                # the wrappers of the setup routines of other modules.
+                "module_state": mirror.module_state,
+                "setup_wrappers": mirror.setup_wrappers,
+                **({"state_setters": mirror.state_setters} if mirror.state_setters else {}),
+                **({"mirror_skipped": mirror.skipped} if mirror.skipped else {}),
             },
             cost=self.cost,
         )
@@ -1540,14 +2093,33 @@ class F2pyGoldenOracle(Oracle):
 
         Sources are compiled in the order they were staged, because a ``use``
         of a module compiled later is a fatal "cannot open module file".
+
+        A source another unit's reference already compiled under the same
+        compiler, flags and modules is taken from the run's object cache
+        (``recast.oracle.objcache``) with the ``.mod`` files it wrote, and
+        one compiled here is filed there; the executor is not asked for a
+        hit.
         """
+        from recast.oracle.objcache import cache_dir, module_files, object_keys, restore, store
+
         objects: list[str] = []
-        for index, relative in enumerate(sources):
+        cache = cache_dir(config)
+        keys = [""] * len(sources)
+        if cache is not None:
+            keys = object_keys(
+                [stage / s for s in sources], compiler=_compiler_version(compiler), flags=flags
+            )
+        mod_dir = stage / MODULE_DIR
+        for index, (relative, key) in enumerate(zip(sources, keys, strict=True)):
             # A bare name in the job's own directory: NumPy's Meson backend
             # copies an extra object into the build directory but names it in
             # ``meson.build`` by the path it was given, so only a basename
             # resolves from both places.
             obj = f"object_{index:04d}.o"
+            if cache is not None and restore(cache, key, stage / obj, mod_dir):
+                objects.append(obj)
+                continue
+            before = module_files(mod_dir)
             job = Job(
                 argv=[
                     compiler,
@@ -1583,6 +2155,8 @@ class F2pyGoldenOracle(Oracle):
                     f"reference compile of {relative} for {unit.uid} failed "
                     f"(exit {result.returncode}); log at {log}\n" + _log_tail(output)
                 )
+            if cache is not None:
+                store(cache, key, stage / obj, mod_dir, module_files(mod_dir) - before)
             objects.append(obj)
         return objects
 
@@ -1606,13 +2180,17 @@ class F2pyGoldenOracle(Oracle):
         return [
             s["name"]
             for s in record["subprograms"]
+            # An internal procedure (``host``: one under a subprogram's own
+            # CONTAINS) is reachable from its host alone; USE cannot name
+            # it, whatever an older record's ``public`` says.
+            if not s.get("host")
             # Reached, not exported: a public name whose interface this
             # wrapper cannot spell stays in the list, because the module says
             # it is part of its surface -- ``materialize`` then leaves it
             # ungated by name and reason (``unspellable``) -- but one that is
             # merely reachable is dropped instead: a complex-valued overload
             # of a generic must not cost its ten siblings their reference.
-            if s.get("public", True) or (s["name"] in reached and _wrappable(record, s["name"]))
+            and (s.get("public", True) or (s["name"] in reached and _wrappable(record, s["name"])))
         ]
 
 

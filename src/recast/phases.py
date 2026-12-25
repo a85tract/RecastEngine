@@ -34,6 +34,7 @@ from recast.errors import ConfigError, PluginError
 from recast.model import Candidate, Facts, Patch, Unit, Verdict
 from recast.observe import RunEventAction, RunEventEntity, RunObserver
 from recast.plugins.recipe import Recipe, Stage
+from recast.recipes import golden_toolchain
 from recast.registry import REGISTRY, Registry
 from recast.run import (
     StageOutcome,
@@ -971,7 +972,13 @@ def _resolved_stage_config(
     override = _json_value(configured, f"config.stages[{stage.plugin!r}]")
     if not isinstance(override, dict):  # Mapping above makes this defensive only.
         raise ConfigError(f"config.stages[{stage.plugin!r}] must be an object")
-    effective: dict[str, object] = {**declared, **override}
+    # The run's toolchain (top-level ``fc``/``cc``) reaches the oracles that
+    # compile; the stage's own table still wins.
+    effective: dict[str, object] = {
+        **declared,
+        **golden_toolchain(semantic_config, stage.plugin),
+        **override,
+    }
     compiler_semantics = semantic_config.get("compiler_semantics")
     if compiler_semantics is not None:
         if not isinstance(compiler_semantics, str) or not compiler_semantics:
@@ -1493,6 +1500,7 @@ def _verification_run(
         return {
             "root": resolved_root,
             "output": destination,
+            "run_workspace": verification_workspace,
             **resolved_stage_config(stage),
         }
 

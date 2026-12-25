@@ -22,6 +22,7 @@ ELEMENTAL = frozenset(
     {
         "abs",
         "acos",
+        "acosh",
         "achar",
         "adjustl",
         "aimag",
@@ -32,10 +33,20 @@ ELEMENTAL = frozenset(
         "amin0",
         "anint",
         "asin",
+        "asinh",
         "atan",
         "atan2",
+        "atanh",
         "bit_size",
+        "bessel_j0",
+        "bessel_j1",
+        "bessel_jn",
+        "bessel_y0",
+        "bessel_y1",
+        "bessel_yn",
         "c_loc",
+        "cabs",
+        "cdabs",
         "ceiling",
         "char",
         "cmplx",
@@ -45,10 +56,21 @@ ELEMENTAL = frozenset(
         "dabs",
         "datan",
         "dble",
+        # The F77 double-complex specifics (``semantics.F77_SPECIFIC_TO_GENERIC``
+        # spells their generics): ``dcmplx(zero, uno)`` is a call, and a
+        # read/write set that did not know the name counted it as a read of
+        # a variable ``dcmplx`` that the translation, spelling ``complex``,
+        # never made (NJOY's ``cshybr``).
+        "dcmplx",
+        "dconjg",
         "dcos",
         "dexp",
+        # The numeric-model inquiries beside ``epsilon``/``huge``/``tiny``:
+        # ``two**(-digits(one))`` (SLATEC's d1mach in NJOY's mathm) parsed as
+        # a subscript of an array called ``digits`` when the name was unknown.
         "digits",
         "dim",
+        "dimag",
         "dlog",
         "dlog10",
         "dmax1",
@@ -82,6 +104,7 @@ ELEMENTAL = frozenset(
         "len_trim",
         "log",
         "log10",
+        "log_gamma",
         "max",
         "max0",
         "maxexponent",

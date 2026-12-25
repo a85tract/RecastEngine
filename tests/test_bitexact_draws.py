@@ -281,6 +281,85 @@ def test_pinned_extents_the_body_takes_are_not_redrawn(tmp_path: Path) -> None:
     assert verdict.metrics["subprograms"]["probe"]["reshaped"] == 0
 
 
+ASSUMED = """\
+_SIGNATURES = {
+    "probe": {
+        "kind": "function",
+        "result": "y",
+        "result_dtype": "float64",
+        "args": [
+            {"name": "n", "intent": "IN", "dtype": "int32"},
+            {
+                "name": "iwk",
+                "intent": "IN",
+                "dtype": "float64",
+                "dims": [{"lb": "1", "ub": None}],
+            },
+        ],
+    }
+}
+
+
+def probe(n, iwk):
+    return float(iwk[int(n)])
+"""
+
+
+def test_an_assumed_shape_dummy_is_grown_past_the_default_the_body_overruns(
+    tmp_path: Path,
+) -> None:
+    """CISM's coicsr fills ``iwk(1:n+1)`` through an assumed-shape dummy.
+    The dummy declares no extent, so it is drawn at ``default_dim`` -- eight,
+    the same as the pinned ``n`` -- and the body's ``n+1`` is a subscript
+    past the end on every draw: no named extent to grow, and a redraw of the
+    values changes nothing. The default is this harness's own choice as much
+    as a named extent is, so it is grown the same way, once, and the metrics
+    say so."""
+    verdict = judge(
+        tmp_path,
+        ASSUMED,
+        SimpleNamespace(w_probe=lambda n, iwk: float(iwk[int(n)])),
+        dims={"n": 8},
+    )
+    assert verdict.confidence is Confidence.BIT_EXACT, verdict.detail
+    probe = verdict.metrics["subprograms"]["probe"]
+    assert probe["extents"] == {"default_dim": 16}
+    assert (probe["points"], probe["redrawn"], probe["reshaped"]) == (10, 0, 0)
+
+
+OPTIONAL_MESSAGE = """\
+_SIGNATURES = {
+    "probe": {
+        "kind": "function",
+        "result": "y",
+        "result_dtype": "float64",
+        "args": [
+            {"name": "x", "intent": "IN", "dtype": "float64"},
+            {"name": "msg", "intent": "IN", "dtype": "str", "optional": True},
+            {"name": "file", "intent": "IN", "dtype": "str", "optional": True},
+        ],
+    }
+}
+
+
+def probe(x, msg=None, file=None):
+    return x * 2.0
+"""
+
+
+def test_an_optional_character_argument_is_not_a_dtype_the_draw_needs(tmp_path: Path) -> None:
+    """WW3's extcde takes an optional message and file name beside the exit
+    code. An optional argument is dropped from both calls, so nothing draws
+    or compares it -- but its dtype was still checked against the ones the
+    harness can draw, and the subprogram failed by name over a message no
+    call passed."""
+    verdict = judge(
+        tmp_path, OPTIONAL_MESSAGE, SimpleNamespace(w_probe=lambda x, msg=None, file=None: x * 2.0)
+    )
+    assert verdict.confidence is Confidence.BIT_EXACT, verdict.detail
+    assert verdict.metrics["subprograms"]["probe"]["points"] == 10
+
+
 NAN = """\
 import numpy as np
 
@@ -511,6 +590,91 @@ def test_shaped_inputs_the_reference_refuses_are_the_profiles_fault(tmp_path: Pa
     assert "the reference does not take: ValueError: invalid mode in probe" in message
 
 
+def test_a_reference_error_stop_on_a_shaped_draw_is_declined_not_fatal(tmp_path: Path) -> None:
+    """A profile shapes the inputs it names and hands the rest back as
+    drawn; the source's own ERROR STOP on such a draw (``ReferenceAborted``:
+    the reference process ended) can be the source refusing an input the
+    profile never touched -- CVMix's kpp kernel stopping on a drawn switch
+    while the profile shaped the column. The draw as drawn tells: the
+    source stops on it too, so the stop is not the profile's and the draw is
+    declined and drawn again, as an unshaped one would be; the subprogram
+    fails by name when no draw is taken, and the run never ends on it."""
+    from recast.oracle.isolated import ReferenceAborted
+
+    root = profile(
+        tmp_path,
+        "import numpy as np\n"
+        "def prepare(unit, subprogram, inputs, rng):\n"
+        "    inputs['x'] = np.float64(abs(float(inputs['x'])) + 1.0)\n"
+        "    return inputs\n",
+    )
+    calls: list[int] = []
+
+    def w_probe(mode: Any, x: Any) -> Any:
+        calls.append(int(mode))
+        if int(mode) not in (1, 2):
+            raise ReferenceAborted("reference w_probe ended the process (exit 1)")
+        return x * 2.0
+
+    # ``mode`` is drawn from 1 to 3 and the profile shapes only ``x``: the
+    # stops on 3 are declined, the rest compared as shaped.
+    verdict = judge(
+        tmp_path, MODE, SimpleNamespace(w_probe=w_probe), root=str(root), ranges={"mode": (1, 3)}
+    )
+    assert verdict.confidence is Confidence.BIT_EXACT, verdict.detail
+    probe = verdict.metrics["subprograms"]["probe"]
+    assert probe["redrawn"] > 0 and probe["shaped"] == 10 + probe["redrawn"], probe
+    assert probe["declined"] == {"reference error stop": probe["redrawn"]}, probe
+    # Each stop was attributed on the draw as drawn: the reference saw the
+    # refused mode once more, and stopped again.
+    assert calls.count(3) == 2 * probe["redrawn"], calls
+
+    # No draw the source takes at all: the subprogram fails by name.
+    verdict = judge(
+        tmp_path, MODE, SimpleNamespace(w_probe=w_probe), root=str(root), ranges={"mode": (3, 3)}
+    )
+    assert verdict.confidence is Confidence.FAILED
+    detail = verdict.detail or ""
+    assert "no draw this harness could compare" in detail, detail
+    assert "reference error stop" in detail, detail
+
+
+def test_a_reference_error_stop_on_the_profiles_own_edit_is_the_profiles_fault(
+    tmp_path: Path,
+) -> None:
+    """The other side of the attribution: the source takes the draw as
+    drawn and stops on the shaped one, so the profile asserted an input the
+    source refuses -- told by name, with the reference's message, as any
+    shaped input the reference does not take is."""
+    from recast.errors import InputProfileError
+    from recast.oracle.isolated import ReferenceAborted
+
+    root = profile(
+        tmp_path,
+        "import numpy as np\n"
+        "def prepare(unit, subprogram, inputs, rng):\n"
+        "    inputs['mode'] = np.int32(7)\n"
+        "    return inputs\n",
+    )
+
+    def w_probe(mode: Any, x: Any) -> Any:
+        if int(mode) not in (1, 2):
+            raise ReferenceAborted("reference w_probe ended the process (exit 1)")
+        return x * 2.0
+
+    with pytest.raises(InputProfileError) as caught:
+        judge(
+            tmp_path,
+            MODE,
+            SimpleNamespace(w_probe=w_probe),
+            root=str(root),
+            ranges={"mode": (1, 2)},
+        )
+    message = str(caught.value)
+    assert "returned inputs the reference does not take" in message, message
+    assert "ended the process" in message, message
+
+
 def test_a_reference_nan_on_shaped_inputs_is_the_profiles_fault(tmp_path: Path) -> None:
     """Both sides going to NaN is a redraw under the generated rules. A
     shaped draw is not drawn again, so a reference NaN on it is the profile
@@ -620,7 +784,7 @@ _SIGNATURES = {
         "kind": "subroutine",
         "result": None,
         "result_dtype": None,
-        "args": [{"name": "msg", "intent": "IN", "dtype": "str"}],
+        "args": [{"name": "msg", "intent": "IN", "dtype": "str", "path": "existing"}],
     },
 }
 
@@ -635,16 +799,19 @@ def shout(msg):
 
 
 def test_a_subprogram_the_harness_has_no_draw_for_is_ungated_by_name(tmp_path: Path) -> None:
-    """numfor's ``print_msg`` takes a message and writes it to stderr. The
-    harness generates no character argument, so it was never compared -- and
-    the coverage gate, judging against what was translated, failed the unit
-    for the silence. Not compared is right; silent is not: it is ungated by
-    name, with the reason, beside what the oracle and the operator declare."""
+    """A character dummy is drawn (``test_bitexact_character_draws``), but
+    one that names a file the body opens ``STATUS='OLD'`` has no draw: it
+    would have to be a file that already holds something. Such a subprogram
+    was never compared -- and the coverage gate, judging against what was
+    translated, once failed the unit for the silence. Not compared is right;
+    silent is not: it is ungated by name, with the reason, beside what the
+    oracle and the operator declare."""
     verdict = judge(tmp_path, SHOUT, SimpleNamespace(w_probe=lambda x: x * 2.0))
     assert verdict.confidence is Confidence.BIT_EXACT, verdict.detail
     assert verdict.metrics["uncovered"] == []
     assert verdict.metrics["ungated"] == {
-        "shout": "character argument msg: no generated draw for one"
+        "shout": "character argument msg: names a file the body opens STATUS='OLD', "
+        "which no generated draw can put there"
     }
     assert "shout (character argument msg" in (verdict.detail or "")
 
@@ -772,6 +939,16 @@ def test_a_draw_the_source_never_returns_from_is_drawn_again(tmp_path: Path) -> 
     assert verdict.metrics["subprograms"]["probe"]["redrawn"] > 0
 
 
+def test_draws_that_never_return_stop_once_they_outnumber_the_trials(tmp_path: Path) -> None:
+    """Every draw loops: refused after one more than the trials, not after
+    waiting out the bound ``draws`` times for each."""
+    module = LOOPS.replace("while int(mode) > 4:", "while True:")
+    truth = SimpleNamespace(w_probe=lambda mode, x: x)
+    verdict = judge(tmp_path, module, truth, call_seconds=0.02, trials=3, draws=500)
+    assert verdict.confidence is Confidence.FAILED
+    assert "4 draw(s) did not return" in verdict.detail
+
+
 OPTIONAL = """\
 _SIGNATURES = {
     "probe": {
@@ -802,13 +979,17 @@ def test_an_optional_argument_of_unknown_intent_does_not_stop_the_comparison(
     assert verdict.confidence is Confidence.BIT_EXACT, verdict.detail
 
 
-def test_a_required_argument_of_unknown_intent_still_stops_it(tmp_path: Path) -> None:
-    """The refusal it is a relaxation of: an argument both sides are passed
-    whose post-call value may or may not be an output is not comparable."""
+def test_a_required_argument_of_unknown_intent_is_compared_as_inout_and_named(
+    tmp_path: Path,
+) -> None:
+    """An argument both sides are passed whose declaration says nothing is
+    compared as INOUT -- Fortran's own reading, and the wrapper's -- rather
+    than refused (``test_bitexact_character_draws`` has the array and the
+    changed-scalar cases); the verdict names the assumption."""
     required = OPTIONAL.replace(', "optional": True', "").replace("maxiter=None", "maxiter")
     verdict = judge(tmp_path, required, SimpleNamespace(w_probe=lambda x, maxiter: x * 2.0))
-    assert verdict.confidence is Confidence.FAILED
-    assert "maxiter have UNKNOWN intent" in (verdict.detail or "")
+    assert verdict.confidence is Confidence.BIT_EXACT, verdict.detail
+    assert "declared without INTENT, compared as INOUT: probe: maxiter" in (verdict.detail or "")
 
 
 WRITER = """\
@@ -978,3 +1159,82 @@ def test_the_profile_reads_the_draw_the_way_python_does() -> None:
     assert isinstance(shaped["xlist"], guarded)  # guarded again for the candidate
     with pytest.raises(_NegativeSubscript):
         shaped["xlist"][-1]
+
+
+FLAT_OF_UNGATED = """\
+_SIGNATURES = {
+    "probe": {
+        "kind": "function",
+        "result": "y",
+        "result_dtype": "float64",
+        "args": [{"name": "x", "intent": "IN", "dtype": "float64"}],
+    },
+    "step": {
+        "kind": "subroutine",
+        "result": None,
+        "result_dtype": None,
+        "args": [
+            {"name": "site", "intent": "IN", "dtype": "UNKNOWN(TYPE(SITE_TYPE))"},
+            {"name": "y", "intent": "OUT", "dtype": "float64"},
+        ],
+    },
+    "step_flat": {
+        "kind": "subroutine",
+        "result": None,
+        "result_dtype": None,
+        "args": [
+            {"name": "site__h", "intent": "IN", "dtype": "float64"},
+            {"name": "y", "intent": "OUT", "dtype": "float64"},
+        ],
+    },
+}
+
+
+def probe(x):
+    return x * 2.0
+
+
+def step(site):
+    return site["h"]
+
+
+def step_flat(site__h):
+    return step({"h": site__h})
+"""
+
+
+def test_a_flat_adapter_of_a_subprogram_the_oracle_left_ungated_is_ungated_with_it(
+    tmp_path: Path,
+) -> None:
+    """The flattener plans ``step`` (an array of a type, say) and the
+    translation carries ``step_flat``; the unit's oracle is the plain f2py
+    one, which wraps no adapter and lists ``step`` as ungated because it
+    cannot spell the type. The adapter is the same subprogram in another
+    spelling, so it has no reference for the oracle's own reason: it is
+    ungated by name, with that reason, beside the original -- not a
+    translation "never compared" that demotes a bit-exact unit (FATES's
+    ``get_active_suction_layers_flat``)."""
+    why = "argument 'site' has dtype 'UNKNOWN(TYPE(SITE_TYPE))', which this wrapper cannot spell"
+    candidate = Candidate(
+        unit="draw:m", transform="test.draw", files={Path("m_numpy.py"): FLAT_OF_UNGATED.encode()}
+    )
+    oracle = OracleRef(
+        unit="draw:m",
+        oracle="test.python-truth",
+        key="k",
+        handle={
+            "module": SimpleNamespace(w_probe=lambda x: x * 2.0),
+            "wrappers": {"probe": "w_probe"},
+            "ungated": {"step": why},
+        },
+    )
+    verdict = BitexactVerifier().verify(
+        Unit(uid="draw:m", kind="subprogram"), candidate, oracle, tmp_path, LocalExecutor(), {}
+    )
+    assert verdict.confidence is Confidence.BIT_EXACT, verdict.detail
+    assert verdict.metrics["uncovered"] == []
+    assert verdict.metrics["ungated"] == {
+        "step": why,
+        "step_flat": f"flat adapter of step, which the oracle left ungated ({why})",
+    }
+    assert "step_flat (flat adapter of step" in (verdict.detail or "")

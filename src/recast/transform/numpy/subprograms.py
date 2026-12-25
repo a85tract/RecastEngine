@@ -29,6 +29,8 @@ the Candidate so a verifier can gate on it.
 
 from __future__ import annotations
 
+import ast
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,12 +38,19 @@ from typing import Any
 from recast.fortran._parse import f03, walk
 from recast.fortran.chunk import chunk_subprogram
 from recast.fortran.constants import is_default_real
-from recast.fortran.interface import CONFLICTING_BOUNDS, emit_name, node_span, subprogram_key
+from recast.fortran.interface import (
+    CONFLICTING_BOUNDS,
+    POINTER_TARGETS_DISAGREE,
+    UNCOMPUTED_REAL_KINDS,
+    emit_name,
+    node_span,
+    subprogram_key,
+)
 from recast.fortran.rwset import captured
 from recast.fortran.semantics import Semantics, for_subprogram
 from recast.transform.numpy.agentic import DeferredHandler, DeferredSite
 from recast.transform.numpy.expressions import EXTENT, Expressions, Remote, _integer_divisions
-from recast.transform.numpy.names import bind_use_statements, kept_between_calls, saved_global
+from recast.transform.numpy.names import USE_STATEMENT, bind_use_statements
 from recast.transform.numpy.names import for_subprogram as names_for
 from recast.transform.numpy.statements import (
     REFUSED,
@@ -50,6 +59,7 @@ from recast.transform.numpy.statements import (
     allocated_dtype,
     derived_array,
     undefined_array,
+    wide_locals_named,
 )
 from recast.transform.numpy.vocabulary import (
     ELEMENTAL_ARRAY,
@@ -65,7 +75,7 @@ __all__ = ["Subprograms"]
 KIND_SUFFIX = re.compile(r"(?<![A-Za-z_])(\d\.?\d*(?:[eE][+-]?\d+)?)\s*_\w+", re.I)
 D_EXPONENT = re.compile(r"(\d\.?\d*)D([+-]?\d+)", re.I)
 ARRAY_CONSTRUCTOR = re.compile(r"\(/\s*(.*?)\s*/\)", re.S)
-DERIVED = re.compile(r"UNKNOWN\(TYPE\((\w+)\)\)")
+DERIVED = re.compile(r"UNKNOWN\((?:TYPE|CLASS)\((\w+)\)\)", re.IGNORECASE)
 INTEGER_TEXT = re.compile(r"-?\s*\d+")
 BOZ_TEXT = re.compile(r"[zboZBO]'([0-9a-fA-F]+)'")
 IDENTIFIER = re.compile(r"[a-zA-Z_]\w*")
@@ -74,37 +84,109 @@ NEWFORM_ARRAY = re.compile(r"\[\s*(.*?)\s*\]", re.S)
 CHARACTER_LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
 
 
-SINGLE_PRECISION = frozenset({"float32", "complex64"})
+def _extended_precision_entities(subprogram: dict[str, Any]) -> list[str]:
+    """The entities a subprogram declares in a real kind wider than double
+    (``real(qp)`` with ``qp = selected_real_kind(30)``), each spelled
+    ``role name (dtype)``. The same fact from the
+    other side: this renderer computes every real as a float64, and a body
+    whose Fortran carries thirty digits would lose half of them at every
+    store with nothing to say so."""
+    found = _entities_of_kind(subprogram, UNCOMPUTED_REAL_KINDS)
+    # A binary128 local parameter has no value here: its fold is a module
+    # constant's only (``QUAD_RUNTIME``), and the name would be unbound.
+    found += [
+        f"parameter {p['name']} ({p['dtype']})"
+        for p in subprogram.get("local_parameters") or []
+        if p.get("dtype") == "float128"
+    ]
+    return found
 
 
-def _single_precision_entities(subprogram: dict[str, Any]) -> list[str]:
-    """The entities a subprogram declares in a single-precision kind, each
-    spelled ``role name (dtype)`` -- dummies, the result, locals and local
-    parameters, in that order. Empty for a routine this renderer can spell.
+def _wide_locals_refused_in_place(
+    subprogram: dict[str, Any], node: Any, record: dict[str, Any]
+) -> dict[str, str]:
+    """The extended-precision locals a body refuses where it names them
+    (name -> dtype), or nothing when the routine is refused whole.
 
-    A ``real`` with no kind is the default real, single in every build the
-    engine targets; ``real(r4)`` is single where the tree or the extension
-    said ``r4`` is; ``real(rk)`` with a routine-local ``rk = r4`` resolves
-    through the frontend's scope aliases. An unresolved kind is not single:
-    it is unknown, and named as such elsewhere.
+    A declaration has no effect on a statement that does not reference the
+    entity, so a local past double precision need not take the routine down:
+    each statement naming it is refused (``Statements.wide_locals``) and the
+    rest computes what the Fortran computes -- Duo's ``symmetryinitialize``,
+    whose ``real(ark) :: o, p2, p3`` only the C2V branch names. That holds
+    only where the statements are the whole of its use. The whole-routine
+    refusal stays for a dummy, result or parameter of the kind (the
+    interface or a fold carries it), a SAVEd local (module state across
+    calls), one a COMMON, EQUIVALENCE, NAMELIST, DATA or statement function
+    names (storage or reads no executable statement spells), one an
+    internal procedure reaches by host association (its statements are
+    another routine's, and the call names nothing), and one a top-level
+    statement or construct header names (every call reaches it: in place
+    gains no path, it only splits the one refusal into many).
     """
+    kinds = UNCOMPUTED_REAL_KINDS
+    if any(argument.get("dtype") in kinds for argument in subprogram.get("args") or []):
+        return {}
+    if subprogram.get("result_dtype") in kinds:
+        return {}
+    if any(p.get("dtype") in kinds for p in subprogram.get("local_parameters") or []):
+        return {}
+    parameters = {p["name"] for p in subprogram.get("local_parameters") or []}
+    wide = {
+        str(local["name"]).lower(): str(local["dtype"])
+        for local in subprogram.get("locals") or []
+        if local["name"] not in parameters and local.get("dtype") in kinds
+    }
+    if not wide:
+        return {}
+    if any(
+        local.get("saved")
+        for local in subprogram.get("locals") or []
+        if str(local["name"]).lower() in wide
+    ):
+        return {}
+    storage = (
+        f03.Common_Stmt,
+        f03.Equivalence_Stmt,
+        f03.Namelist_Stmt,
+        f03.Data_Stmt,
+        f03.Stmt_Function_Stmt,
+    )
+    for statement in walk(_specification(node), storage):
+        if {str(name).lower() for name in walk(statement, f03.Name)} & set(wide):
+            return {}
+    # A top-level statement naming one runs on every call (a construct's
+    # header too): refusing it in place leaves no path free of the kind,
+    # only the one refusal split into many.
+    for part in (c for c in node.children if isinstance(c, f03.Execution_Part)):
+        if any(wide_locals_named(statement, wide) for statement in part.children):
+            return {}
+    host = str(subprogram.get("name") or "").lower()
+    for inner in record.get("subprograms") or []:
+        if str(inner.get("host") or "").lower() != host:
+            continue
+        if {str(name).lower() for name in inner.get("host_vars") or ()} & set(wide):
+            return {}
+    return wide
+
+
+def _entities_of_kind(subprogram: dict[str, Any], dtypes: frozenset[str]) -> list[str]:
     found: list[str] = []
     for argument in subprogram.get("args") or []:
-        if argument.get("dtype") in SINGLE_PRECISION:
+        if argument.get("dtype") in dtypes:
             found.append(f"dummy {argument['name']} ({argument['dtype']})")
-    if subprogram.get("result_dtype") in SINGLE_PRECISION:
+    if subprogram.get("result_dtype") in dtypes:
         found.append(f"result {subprogram.get('result')} ({subprogram['result_dtype']})")
     parameters = {p["name"] for p in subprogram.get("local_parameters") or []}
     for local in subprogram.get("locals") or []:
-        if local["name"] not in parameters and local.get("dtype") in SINGLE_PRECISION:
+        if local["name"] not in parameters and local.get("dtype") in dtypes:
             found.append(f"local {local['name']} ({local['dtype']})")
     for parameter in subprogram.get("local_parameters") or []:
-        if parameter.get("dtype") in SINGLE_PRECISION:
+        if parameter.get("dtype") in dtypes:
             found.append(f"parameter {parameter['name']} ({parameter['dtype']})")
     return found
 
 
-def _literal_array(inner: str) -> str | None:
+def _literal_array(inner: str, default_real: str = "float32") -> str | None:
     """A ``[ ... ]`` constructor of nothing but literals, rendered element by
     element at the precision the compiler evaluated each in, or ``None``.
 
@@ -122,6 +204,11 @@ def _literal_array(inner: str) -> str | None:
     rendered: list[str] = []
     integral = True
     for item in items:
+        if item.startswith("+"):
+            # ``+.10035582187599795575754676712933e-1_kr``: SLATEC signs every
+            # coefficient of its Chebyshev tables, and a unary plus on a
+            # literal is the literal.
+            item = item[1:].strip()
         compact = item.replace(" ", "")
         if re.fullmatch(r"'[^']*'", item):
             rendered.append(item)
@@ -130,7 +217,7 @@ def _literal_array(inner: str) -> str | None:
             rendered.append(str(int(compact)))
         elif REAL_TEXT.fullmatch(item):
             base = compact.split("_")[0].replace("d", "e").replace("D", "e")
-            if is_default_real(compact):
+            if is_default_real(compact) and default_real != "float64":
                 rendered.append(f"np.float64(np.float32('{base}'))")
             else:
                 rendered.append(f"np.float64('{base}')")
@@ -195,6 +282,10 @@ def strip_kind(expression: str) -> str:
     return KIND_SUFFIX.sub(r"\1", D_EXPONENT.sub(r"\1e\2", expression))
 
 
+_RENAMING_USE = re.compile(r"^\s*use\s*(?:,\s*\w+\s*::)?\s*(\w+)\s*,\s*only\s*:\s*(.*)$", re.I)
+"""``use m, only: a => b, c``: the module and its only-list."""
+
+
 @dataclass
 class Subprograms:
     """Assemble subprograms for one module.
@@ -228,12 +319,27 @@ class Subprograms:
     companions: tuple[dict[str, Any], ...] = ()
     use_parameters: dict[str, str] = field(default_factory=dict)
     use_parameter_types: dict[str, str] = field(default_factory=dict)
+    use_parameter_refusals: dict[str, str] = field(default_factory=dict)
+    """Use-imported constants the fold could not spell, with the reason; a
+    read of one is a refusal block where it happens (``Names``)."""
     companion_globals: dict[str, str] = field(default_factory=dict)
+    companion_scopes: dict[str, dict[str, str]] = field(default_factory=dict)
+    """Module -> {name: spelling}: what a subprogram's own USE of a companion
+    binds, over ``companion_globals`` (``translate.companion_scopes``)."""
     externals: dict[str, dict[str, Any]] = field(default_factory=dict)
     remotes: dict[str, Remote] = field(default_factory=dict)
     stub_procedures: frozenset[str] = frozenset()
     """Procedures use-imported from a stubbed module; a call to one that no
     statement stub answers is a raise, not a deferral of its block."""
+    stub_noops: frozenset[str] = frozenset()
+    """Those of them that are subroutines reading their arguments only (the
+    frontend's ``stub_noop_procedures``): a call is a no-op, and named."""
+    stub_loggers: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """Those of them that write a record to a unit (the frontend's
+    ``stub_log_procedures``, ``{local: (module, name)}``): under
+    ``log_writes`` a call goes through the stand-in."""
+    mpi_ranks: int = 0
+    """``1``: the MPI library at one rank (``Statements.mpi_ranks``)."""
     function_stubs: dict[str, str] = field(default_factory=dict)
     statement_stubs: dict[str, str] = field(default_factory=dict)
     intrinsics: dict[str, Any] = field(default_factory=dict)
@@ -290,6 +396,23 @@ class Subprograms:
     """
 
     poison_integers: bool = False
+    lane_nests: bool = True
+    """Passed to ``Statements.lane_nests``; the ``lane_nests`` config key."""
+    log_writes: bool = False
+    """Passed to ``Statements.log_writes``; the ``log_writes`` config key."""
+    compiled_externals: bool = False
+    """Passed to ``Statements.compiled_externals``; the config key of that name."""
+    vectorized_loops: dict[str, list[int]] = field(default_factory=dict)
+    """Source file name -> the lines the reference compiler reported
+    vectorized (the ``vectorized_loops`` config key, from gfortran's
+    ``-fopt-info-vec-optimized``); passed to ``Statements.vectorized_lines``
+    for this record's file. A file the report does not name is unknown."""
+    sequence_views: bool = False
+    """An explicit-shape rank-1 dummy is a view of its actual's leading
+    elements (``_sequence_view``); the ``sequence_views`` config key. On for
+    a hosted run, whose callers are the program's; off
+    for a standalone translation, whose text the JAX lowering reads and whose
+    calls are sized from the dumps."""
     """The integer arm of ``poison_undefined``, and off even when that is on.
 
     An undefined integer read cannot announce itself the way a float one can:
@@ -310,6 +433,15 @@ class Subprograms:
     """``"subprogram/block"`` -> an operator-audited replacement for a block
     the mechanical rules refuse. Applied verbatim, and recorded as such."""
 
+    saved_inits: dict[str, list[str]] = field(init=False, default_factory=dict)
+    """Subprogram key -> the module-scope lines that initialise its SAVEd
+    locals once. The module places them ahead of every function, outside any
+    function's span, where the file's block rebase would otherwise count them
+    as the last block's writes."""
+    saved_names: dict[str, str] = field(init=False, default_factory=dict)
+    """Emitted module-level name -> source local, for every SAVEd local kept
+    as ``<sub>__<local>`` (``_saved_locals``): the rename the read/write
+    cross-check has to undo."""
     use_bindings: dict[str, str] = field(init=False, default_factory=dict)
     intrinsic_aliases: frozenset[str] = field(init=False, default=frozenset())
     """Aliases bound to the runtime's intrinsic-module namespaces.
@@ -322,6 +454,10 @@ class Subprograms:
     """Derived in ``__post_init__`` from the module's USE statements; see
     ``names.bind_use_statements``. ``stub_imports`` are the header lines for
     USE'd modules that are not companions."""
+
+    _kept_outs: dict[str, str] = field(init=False, default_factory=dict)
+    """The subprogram being rendered: its OUT scalars a path may leave
+    unassigned, each with its UB-guard zero (``_scalar_outs_left_unassigned``)."""
 
     deferred_handler: DeferredHandler | None = None
     """Consulted at the moment a block is refused, with the refusal in hand.
@@ -382,16 +518,70 @@ class Subprograms:
 
     # -- the per-subprogram stack ---------------------------------------------
 
+    def _default_real(self) -> str:
+        """The kind of a bare ``real`` in this unit's build: the kind
+        table's ``""`` entry (the frontend's ``default_real``), else single."""
+        # ``getattr``: the token pass is also driven on a bare instance
+        # (``Subprograms.__new__``) that carries no record at all.
+        record = getattr(self, "record", None) or {}
+        assumed = str((record.get("kind_map") or {}).get("", ""))
+        return assumed if assumed in ("float32", "float64") else "float32"
+
+    def _scoped_uses(self, record: dict[str, Any]) -> dict[str, str]:
+        """The names a subprogram's own USE statements bind, and its host's
+        for an internal procedure (its own win: a USE in the internal scope
+        hides the host's name). The module-wide table merges every USE of the
+        file, the first companion to declare a name winning: RRTMG's
+        ``taugb2`` read ``rrlw_kg01``'s ``absa`` where it uses ``rrlw_kg02``'s."""
+        if not self.companion_scopes:
+            return {}
+        hosts = {s["name"]: s for s in self.record.get("subprograms") or () if not s.get("host")}
+        scopes = [record]
+        host = hosts.get(str(record.get("host") or "").lower())
+        if host is not None:
+            scopes.insert(0, host)
+        bound: dict[str, str] = {}
+        for scope in scopes:
+            for statement in scope.get("use_statements") or ():
+                match = USE_STATEMENT.match(statement)
+                if not match:
+                    continue
+                names = self.companion_scopes.get(match.group(1).lower())
+                if not names:
+                    continue
+                if not match.group(2):
+                    bound.update(names)
+                    continue
+                for item in match.group(2).split(","):
+                    local, _, remote = (x.strip().lower() for x in item.partition("=>"))
+                    spelled = names.get(remote or local)
+                    if local and spelled is not None:
+                        bound[local] = spelled
+        return bound
+
     def floors(self, name: str) -> Statements:
         """Semantics, names, expressions and statements for one subprogram."""
-        semantics = for_subprogram(self.record, name, companions=self.companions)
+        # The constants this unit use-imports from the tree's constants
+        # modules, typed by the frontend (``use_imported_dtypes``): the same
+        # table the read/write analysis dispatched with, so a generic call
+        # over one resolves identically on both sides of the rwset check.
+        semantics = for_subprogram(
+            self.record,
+            name,
+            companions=self.companions,
+            imported_dtypes=self.record.get("use_imported_dtypes") or {},
+        )
         names = names_for(
             semantics,
             self.constants,
             use_parameters=self.use_parameters,
-            companion_globals=self.companion_globals,
+            companion_globals={
+                **self.companion_globals,
+                **self._scoped_uses(semantics.subprogram),
+            },
             use_bindings=self.use_bindings,
             use_parameter_types=self.use_parameter_types,
+            use_parameter_refusals=self.use_parameter_refusals,
         )
         shadowed = {a["name"] for a in semantics.subprogram["args"]}
         shadowed |= {loc["name"] for loc in semantics.subprogram.get("locals") or ()}
@@ -403,14 +593,51 @@ class Subprograms:
         # disagree on a name leave it conflicting; the module's own record
         # wins over any of them. A USE rename is not followed.
         allocated: dict[str, Any] = {}
+        conflicts: dict[str, str] = {}
         for companion in self.companions:
             for name, bounds in (companion.get("module_allocate_bounds") or {}).items():
                 if name in allocated and allocated[name] != bounds:
                     allocated[name] = CONFLICTING_BOUNDS
                 else:
                     allocated[name] = bounds
+            conflicts.update(companion.get("module_allocate_conflicts") or {})
         allocated.update(self.record.get("module_allocate_bounds", {}))
+        conflicts.update(self.record.get("module_allocate_conflicts") or {})
         allocated = {name: bounds for name, bounds in allocated.items() if name not in shadowed}
+        # A USE rename binds a companion's variable under another name
+        # (WAVEWATCH III's w3gath: ``use w3wdatmd, only: a => va``, ``va``
+        # allocated from 0 on its second axis): its bounds go with it.
+        renamed = self._use_renames(semantics, shadowed)
+        for local, (other, remote) in renamed.items():
+            there = other.get("module_allocate_bounds") or {}
+            if remote in there:
+                allocated[local] = there[remote]
+                why = (other.get("module_allocate_conflicts") or {}).get(remote)
+                if why:
+                    conflicts[local] = why
+        # A module pointer its module associates with components allocated
+        # over different lower bounds (WAVEWATCH III's ``p2sms => wadats(imod)%
+        # p2sms`` or ``%xp2sms``) has the run's bounds: a reader looks them up
+        # under ``module.name`` (``_f_state_lb``), as a host enters
+        # them for the state a delegated call crosses; with nobody to enter
+        # them (a replay) the lookup refuses, at the reference.
+        run_bounded: dict[str, tuple[str, int]] = {}
+        bindings = [
+            (r, n, n)
+            for r in (*self.companions, self.record)
+            for n in r.get("module_allocate_conflicts") or {}
+        ]
+        bindings += [(other, remote, local) for local, (other, remote) in renamed.items()]
+        for record, name, local in bindings:
+            home = str(record.get("module") or "").lower()
+            why = (record.get("module_allocate_conflicts") or {}).get(name)
+            if not str(why).startswith(POINTER_TARGETS_DISAGREE) or local in shadowed:
+                continue
+            state = next(
+                (s for s in record.get("module_state") or () if s.get("name") == name), None
+            )
+            if home and state and state.get("pointer") and state.get("dims"):
+                run_bounded[local] = (f"{home}.{name}", len(state["dims"]))
         expressions = self.expressions_class(
             semantics,
             names,
@@ -424,6 +651,8 @@ class Subprograms:
             intrinsics={k: v for k, v in self.intrinsics.items() if isinstance(v, dict)},
             elemental=_is_elemental(semantics.subprogram),
             allocated_bounds=allocated,
+            allocate_conflicts=conflicts,
+            run_bounded_pointers=run_bounded,
             kind_map={
                 k.lower(): v
                 for table in (
@@ -442,27 +671,127 @@ class Subprograms:
             expressions,
             externals=self.externals,
             stub_procedures=self.stub_procedures,
+            stub_noops=self.stub_noops,
+            stub_loggers=dict(self.stub_loggers),
+            mpi_ranks=self.mpi_ranks,
             stubs=dict(self.statement_stubs),
             call_transforms=dict(self.call_transforms),
             poison_undefined=self.poison_undefined,
             buffer_out_arrays=self.buffer_out_arrays,
             poison_integers=self.poison_integers,
+            lane_nests=self.lane_nests,
+            log_writes=self.log_writes,
+            compiled_externals=self.compiled_externals,
+            vectorized_lines=self._vectorized_lines(),
         )
+
+    def _use_renames(
+        self, semantics: Any, shadowed: set[str]
+    ) -> dict[str, tuple[dict[str, Any], str]]:
+        """Local name -> (the companion's record, its name there) for every
+        ``use m, only: local => remote`` of the module, the host and this
+        subprogram that binds a companion's variable."""
+        by_module = {str(c.get("module") or "").lower(): c for c in self.companions}
+        sub = semantics.subprogram
+        host = next(
+            (
+                s
+                for s in self.record.get("subprograms") or ()
+                if s.get("name") == sub.get("host") and not s.get("host")
+            ),
+            None,
+        )
+        out: dict[str, tuple[dict[str, Any], str]] = {}
+        for scope in (self.record, host or {}, sub):
+            for statement in scope.get("use_statements") or ():
+                match = _RENAMING_USE.match(str(statement))
+                other = by_module.get(match.group(1).lower()) if match else None
+                if match is None or other is None:
+                    continue
+                for item in match.group(2).split(","):
+                    local, arrow, remote = (x.strip().lower() for x in item.partition("=>"))
+                    if arrow and local and remote and local not in shadowed:
+                        out[local] = (other, remote)
+        return out
+
+    def _vectorized_lines(self) -> frozenset[int] | None:
+        source = os.path.basename(str(self.record.get("source_file") or ""))
+        lines = self.vectorized_loops.get(source)
+        return None if lines is None else frozenset(int(line) for line in lines)
 
     # -- assembly -------------------------------------------------------------
 
     def render(self, node: Any, name: str) -> tuple[list[str], list[dict[str, Any]]]:
-        """One whole subprogram: its emitted lines and its block report."""
+        """One whole subprogram: its emitted lines and its block report.
+
+        Python refuses a function whose blocks nest more than twenty deep
+        (``too many statically nested blocks``), and a module holding one
+        does not import: NJOY's heatr ``nheat``, twenty goto regions over one
+        statement list, took the nine recorded kernels beside it down with
+        it. The region budget counts regions, not the ``while``/``try``/
+        ``for`` blocks they and the body open, so the emitted function is
+        compiled, and one the interpreter refuses for nesting is rendered
+        again with fewer regions: the gotos past the budget refuse as
+        deferred blocks, which the gate sees, instead of a module nobody can
+        load.
+        """
+        budget = Statements.MAX_REGION_DEPTH
+        keep_saved = True
+        while True:
+            try:
+                lines, report = self._render(node, name, budget, keep_saved)
+            except _SavedNotKept:
+                keep_saved = False
+                continue
+            if budget <= 0 or not _nests_too_deep(lines):
+                return lines, report
+            budget -= 1
+
+    def _render(
+        self, node: Any, name: str, region_budget: int, keep_saved: bool = True
+    ) -> tuple[list[str], list[dict[str, Any]]]:
         statements = self.floors(name)
+        statements.MAX_REGION_DEPTH = region_budget
         statements.scan(node)
         semantics = statements.semantics
         subprogram = semantics.subprogram
 
+        self._kept_outs = _scalar_outs_left_unassigned(subprogram, node)
         lines = [self.signature(subprogram)]
         span = subprogram["line_span"]
         lines.append(f'    """L{span[0]}-L{span[1]} {subprogram["kind"]} (machine-translated)."""')
 
-        written: list[str] = []
+        # A SAVEd local keeps its value between calls: module-level state of
+        # the candidate, ``<sub>__<local>``, initialised once where the
+        # module is loaded and declared global here (see ``_saved_locals``).
+        saved = self._saved_locals(subprogram, semantics, statements) if keep_saved else {}
+        # Local arrays an EQUIVALENCE associates: views of one module buffer
+        # (``_equivalenced_locals``), a SAVEd one's module value and a per-call
+        # one's prologue line alike.
+        eqv_buffers, eqv_views = (
+            _equivalenced_locals(subprogram, node, emit_name(subprogram))
+            if keep_saved
+            else ([], {})
+        )
+        for local, (kept, _) in list(saved.items()):
+            if local.lower() in eqv_views:
+                saved[local] = (kept, eqv_views[local.lower()] + "  # SAVEd local (EQUIVALENCE)")
+        statements.wide_locals = _wide_locals_refused_in_place(subprogram, node, self.record)
+        if saved:
+            lines.append("    global " + ", ".join(sorted(kept for kept, _ in saved.values())))
+        # The DATA objects among them are initialized on the first call.
+        data_locals = {
+            str(loc["name"]).lower() for loc in subprogram.get("locals") or () if loc.get("data")
+        }
+        kept_data = {n.lower() for n in saved} & data_locals
+        if kept_data:
+            marker = f"_saved_{emit_name(subprogram)}"
+            lines += [
+                f"    global {marker}",
+                f"    _fresh = {marker!r} not in globals()",
+                f"    {marker} = True",
+            ]
+
         if subprogram["module_state_written"]:
             shadowed = {a["name"] for a in subprogram["args"]} | {
                 local["name"] for local in subprogram.get("locals") or []
@@ -470,18 +799,30 @@ class Subprograms:
             written = sorted(
                 pysafe(n) for n in subprogram["module_state_written"] if n not in shadowed
             )
-        # A SAVEd local the body changes lives at module scope, beside the
-        # marker that says the subprogram has run (``_saved_locals``).
-        kept = statements.names.saved
-        if kept:
-            written += [saved_global(subprogram), *sorted(kept.values())]
-        if written:
-            lines.append("    global " + ", ".join(written))
+            if written:
+                lines.append("    global " + ", ".join(written))
 
-        lines.extend(self._result_initializer(subprogram, semantics, statements))
+        result = self._result_initializer(subprogram, semantics, statements)
+        # A result bounded by a local PARAMETER (``r(n, m)``) is allocated
+        # in the prologue, once the parameters a bound names are defined.
+        bounded = bool(self._extent_parameters(subprogram, subprogram.get("result_dims") or []))
+        if not bounded:
+            lines.extend(result)
 
         prologue_refusals: list[tuple[str, int, int]] = []
-        prologue = self._prologue(subprogram, semantics, statements, prologue_refusals)
+        prologue = self._prologue(
+            subprogram,
+            semantics,
+            statements,
+            prologue_refusals,
+            frozenset(saved),
+            result if bounded else [],
+        )
+        for k, line in enumerate(prologue):
+            target, _, _ = line.strip().partition(" = ")
+            view = next((n for n in eqv_views if pysafe(n) == target), None)
+            if view is not None and view not in {s.lower() for s in saved}:
+                prologue[k] = f"    {target} = {eqv_views[view]}  # EQUIVALENCE view"
         # Where the prologue's first line lands: after the header comment.
         prologue_at = len(lines) + 1
         if prologue:
@@ -524,7 +865,7 @@ class Subprograms:
             }
             before = len(lines)
             try:
-                lines.extend(self._data_block(statement, statements))
+                lines.extend(self._data_block(statement, statements, kept_data))
                 data_entry["status"] = "mechanical"
             except REFUSED as refusal:
                 reason = f"DATA deferred: {refusal}"
@@ -537,79 +878,36 @@ class Subprograms:
 
         blocks = list(chunk_subprogram(node))
 
-        # A subprogram-level forward goto-region: `goto L` in top-level
-        # blocks i..j-1 jumping to a top-level `L continue` block j wraps
-        # those blocks in try/except. Detection mirrors the do-body rule,
-        # and only the first such region is taken.
-        region_open: dict[int, str] = {}
-        region_close: dict[int, str] = {}
-        # A subprogram-level *backward* goto-region: `L continue` at block i
-        # with `goto L` in a later block j is a loop -- everything from the
-        # label to the last such goto runs again. Taken before the forward
-        # case, as the statement-level rule orders it, and only one region
-        # per subprogram either way.
-        back_open: dict[int, str] = {}
-        back_close: dict[int, str] = {}
-        for at, (_, statement, _) in enumerate(blocks):
-            if isinstance(statement, f03.Continue_Stmt):
-                label = statements.label(statement)
-                if not label or label in statements.consumed_labels:
-                    continue
-                jumps = [
-                    later
-                    for later in range(at + 1, len(blocks))
-                    if any(
-                        str(goto.children[0]) == label
-                        for goto in walk(blocks[later][1], f03.Goto_Stmt)
-                    )
-                ]
-                if jumps and not back_open:
-                    back_open[at] = label
-                    back_close[jumps[-1]] = label
-        for at, (_, statement, _) in enumerate(blocks):
-            if back_open:
-                break
-            if isinstance(statement, f03.Continue_Stmt):
-                label = statements.label(statement)
-                if not label or label in statements.consumed_labels:
-                    continue
-                jumps = [
-                    earlier
-                    for earlier in range(at)
-                    if any(
-                        str(goto.children[0]) == label
-                        for goto in walk(blocks[earlier][1], f03.Goto_Stmt)
-                    )
-                ]
-                if jumps and not region_open:
-                    region_open[jumps[0]] = label
-                    region_close[at] = label
-
-        in_region = None
-        in_loop_region = None
+        # The goto regions over the top-level blocks, planned exactly as a
+        # statement sequence plans its own (``Statements.region_events``):
+        # nested, forward or backward, on any labelled statement. The
+        # difference is only that every block keeps its own report entry,
+        # rendered at the depth the open regions put it.
+        events = statements.region_events([statement for _, statement, _ in blocks])
+        open_regions: list[tuple[tuple[str, str], int]] = []
+        depth = 1
         for at, (block, statement, span) in enumerate(blocks):
-            if at in back_open:
-                label = back_open[at]
-                lines.append(f"    while True:  # backward-goto region (label {label})")
-                lines.append("        try:")
-                statements.active_labels.append(("region", label))
-                in_loop_region = label
-            if at in region_open:
-                label = region_open[at]
-                lines.append(f"    try:  # forward-goto region (label {label})")
-                statements.active_labels.append(("region", label))
-                in_region = label
-            if at in region_close:
-                statements.active_labels.pop()
-                lines.append("    except _FGoto as _g:")
-                lines.append(f"        if _g.args[0] != '{region_close[at]}':")
-                lines.append("            raise")
-                lines.append(f"        pass  # {region_close[at]} (region exit)")
-                in_region = None
+            closed_here: str | None = None
+            for event in events.before.get(at, ()):
+                if event[0] == "close":
+                    opened, outer = open_regions.pop()
+                    lines.extend(statements.close_region(opened, outer))
+                    depth = outer
+                    closed_here = opened[1]
+                elif event[0] == "step":
+                    lines.extend(statements.step_region(event, depth, open_regions[-1][0][1]))
+                else:
+                    lines.extend(statements.open_region(event, depth))
+                    open_regions.append((event, depth))
+                    depth += statements.region_indent(event)
+            pad = "    " * depth
+            if isinstance(statement, f03.Continue_Stmt) and closed_here == statements.label(
+                statement
+            ):
                 # The label block itself is consumed by the wrapper, but
                 # still emits its marker (re-scans of the output key on it).
-                lines.append(f"    # {block} <- L{span[0]}-L{span[1]}")
-                lines.append("    pass  # label block consumed by region")
+                lines.append(f"{pad}# {block} <- L{span[0]}-L{span[1]}")
+                lines.append(f"{pad}pass  # label block consumed by region")
                 report.append(
                     {
                         "subprogram": emit_name(subprogram),
@@ -632,8 +930,6 @@ class Subprograms:
             # deeper, its marker comment included. The refusing path below
             # worked this out and the accepting one did not, so a region's
             # blocks carried their markers at the outer indent.
-            depth = 3 if in_loop_region else (2 if in_region else 1)
-            pad = "    " * depth
             patch = self.patches.get(f"{subprogram['name']}/{block}")
             if patch is not None:
                 lines.append(
@@ -645,23 +941,69 @@ class Subprograms:
                 entry["py_lines"] = [start + 1, len(lines)]
                 report.append(entry)
                 continue
+            # A refusal raised inside a nested region leaves the entries its
+            # opening pushed (the region and dispatch labels, a DO's exit
+            # label) and its depth: the next block would see a region that is
+            # not open around it. The block's refusal takes them back.
+            open_labels = len(statements.active_labels)
+            open_depth = statements.region_depth
             try:
                 statements.dropped_reads.clear()
                 statements.not_ported.clear()
+                statements.stub_noop_calls.clear()
+                statements.deferred_sites.clear()
                 statements.expressions.assumed_scalar.clear()
+                dispatched = set(statements.dispatch)
+                # Bound anew for every block: a refusal raised *inside*
+                # ``render`` leaves it None, and the in-place path below must
+                # not pick up the previous block's body under this block's
+                # marker (NJOY's ``covcal``: an internal write deferred in
+                # place, then a goto the lowering refuses, in one block).
+                body: list[str] | None = None
                 body = statements.render(statement, depth)
+                if statements.deferred_sites:
+                    # A statement inside the construct was refused in place:
+                    # the block is a deferred site all the same -- the same
+                    # entry, offered to the hook and listed on the queue, as
+                    # if the rules had refused it whole -- but the body it
+                    # keeps is the translated construct, which raises on the
+                    # refused path only, in place of a raise for the block.
+                    raise NoRule("; ".join(statements.deferred_sites))
                 lines.append(f"{pad}# {block} <- L{span[0]}-L{span[1]}")
-                lines.extend(body)
+                lines.extend(body or [f"{pad}pass"])
                 entry["status"] = "mechanical"
                 if statements.dropped_reads:
                     entry["dropped_reads"] = sorted(statements.dropped_reads)
+                if statements.stub_noop_calls:
+                    # Mechanical, but a call in it did nothing on this side:
+                    # the report names the stub subroutine so a reader of
+                    # the candidate knows the log line (or timer) is gone.
+                    entry["stub_noops"] = sorted(statements.stub_noop_calls)
                 if statements.not_ported:
                     # Not deferred -- the branch around the raise is kept --
                     # but not translated either, and the report says which.
                     entry["not_ported"] = sorted(statements.not_ported)
                 if statements.expressions.assumed_scalar:
                     entry["assumed_scalar"] = sorted(statements.expressions.assumed_scalar)
+                if set(statements.dispatch) - dispatched:
+                    # A binding on a ``class(...)`` object resolved to the
+                    # declared type's implementation: a choice, and the
+                    # report says which was made where.
+                    entry["dispatch"] = {
+                        call: target
+                        for call, target in statements.dispatch.items()
+                        if call not in dispatched
+                    }
             except REFUSED as refusal:
+                del statements.active_labels[open_labels:]
+                statements.region_depth = open_depth
+                # In place only when the construct *was* rendered and the
+                # refusal is the one raised above for its deferred sites. A
+                # rule refusing a later statement of the same construct --
+                # a goto that is not a loop-exit pattern, after an internal
+                # write already deferred in place -- leaves no body to keep,
+                # and the block is a whole-block raise like any other.
+                in_place = body is not None and bool(statements.deferred_sites)
                 filled, why_not = self._fill(
                     emit_name(subprogram), block, statement, span, refusal, statements
                 )
@@ -677,6 +1019,18 @@ class Subprograms:
                     # that something answered.
                     entry.update({k: v for k, v in filled.items() if k != "python"})
                     entry["status"] = "agent_filled"
+                elif in_place:
+                    lines.append(
+                        f"{pad}# {block} <- L{span[0]}-L{span[1]} AGENT_QUEUE (in place): {refusal}"
+                    )
+                    lines.extend(body or [])
+                    entry["status"] = "agent_queue"
+                    entry["reason"] = str(refusal)
+                    entry["in_place"] = True
+                    if statements.dropped_reads:
+                        entry["dropped_reads"] = sorted(statements.dropped_reads)
+                    if why_not:
+                        entry["handler_error"] = why_not
                 else:
                     lines.append(f"{pad}# {block} <- L{span[0]}-L{span[1]} AGENT_QUEUE: {refusal}")
                     lines.append(f"{pad}raise NotImplementedError({str(refusal)!r})  # {block}")
@@ -686,15 +1040,10 @@ class Subprograms:
                         entry["handler_error"] = why_not
             entry["py_lines"] = [start + 1, len(lines)]
             report.append(entry)
-            if at in back_close:
-                label = back_close[at]
-                statements.active_labels.pop()
-                lines.append("            break  # natural exit")
-                lines.append("        except _FGoto as _g:")
-                lines.append(f"            if _g.args[0] != '{label}':")
-                lines.append("                raise")
-                lines.append(f"            pass  # {label} (loop restart)")
-                in_loop_region = None
+            for _ in events.after.get(at, ()):
+                opened, outer = open_regions.pop()
+                lines.extend(statements.close_region(opened, outer))
+                depth = outer
 
         tail = statements.returned_value()
         last_code = next(
@@ -708,7 +1057,98 @@ class Subprograms:
         if not last_code.startswith("    return"):
             lines.append(f"    return {tail}" if tail else "    return")
         lines.append("")
+        if saved:
+            if not _rename_saved(lines, {pysafe(n): kept for n, (kept, _) in saved.items()}):
+                raise _SavedNotKept
+            self.saved_names.update({kept: local.lower() for local, (kept, _) in saved.items()})
+        self.saved_inits[name] = eqv_buffers + [
+            f"{kept} = {value}" for kept, value in saved.values()
+        ]
         return lines, report
+
+    @staticmethod
+    def _data_block(statement: Any, statements: Statements, kept: set[str]) -> list[str]:
+        """A DATA statement's assignments: every call, or the first only.
+
+        DATA initializes what it names once, before the first call, and the
+        objects are SAVEd by it. For objects the body never changes, running
+        the assignments at every entry is the same thing; for ones it does
+        change, they run under ``_fresh``. A statement naming both kinds would need splitting,
+        and is refused.
+        """
+        objects: set[str] = set()
+        for group in walk(statement, f03.Data_Stmt_Object_List):
+            objects.update(str(r.children[0]).lower() for r in walk(group, f03.Part_Ref))
+            objects.update(
+                str(item).lower()
+                for item in getattr(group, "children", ())
+                if isinstance(item, f03.Name)
+            )
+        changed = objects & kept
+        if not changed:
+            return statements.data_statement(statement, 1)
+        if changed != objects:
+            raise NoRule(
+                f"DATA initializes {', '.join(sorted(changed))}, which the body changes, "
+                f"beside {', '.join(sorted(objects - changed))}, which it does not"
+            )
+        return ["    if _fresh:", *statements.data_statement(statement, 2)]
+
+    def _saved_locals(
+        self, subprogram: dict[str, Any], semantics: Semantics, statements: Statements
+    ) -> dict[str, tuple[str, str]]:
+        """``{local: (module-level name, initial value)}`` for the SAVEd locals.
+
+        A local named by a SAVE statement, a bare SAVE, the SAVE attribute
+        or given an initializer (the frontend's ``saved``) keeps between
+        calls what the last call left: NJOY's ``sigcoh`` sets ``k``,
+        ``recon`` and ``scon`` on its ``e = 0`` call and reads them on every
+        later one. Such a local is the candidate's module state, named
+        ``<sub>__<local>`` as the recorder writes it, and its first value is
+        the one the prologue gave it on every call before: the initializer,
+        or the UB-guard zero. Only a value computable where the module loads
+        -- no dummy, local or local parameter in it -- is kept; any other
+        local stays a per-call local as before.
+
+        A local a DATA statement initializes is SAVEd by it (F2018 8.6.7),
+        and an allocatable one keeps its allocation; both are kept where the
+        body changes them. The DATA assignments then run on the first call
+        only (``_data_block``)."""
+        own = (
+            {str(a["name"]) for a in subprogram["args"]}
+            | {str(loc["name"]) for loc in subprogram.get("locals") or ()}
+            | {str(p["name"]) for p in subprogram["local_parameters"]}
+        )
+        own_py = {pysafe(n) for n in own}
+        parameter_names = {p["name"] for p in subprogram["local_parameters"]}
+        prefix = emit_name(subprogram)
+        out: dict[str, tuple[str, str]] = {}
+        for local in subprogram.get("locals") or ():
+            if not (local.get("saved") or local.get("data")):
+                continue
+            if (local.get("data") or local.get("allocatable")) and not local.get("written"):
+                continue
+            if local["name"] in parameter_names or self._types_an_intrinsic(local, statements):
+                continue
+            if str(local["dtype"]) not in SAVED_DTYPES:
+                continue
+            emitted = self._local(local, semantics, statements, [])
+            if len(emitted) != 1:
+                continue
+            target = f"    {pysafe(local['name'])} = "
+            if not emitted[0].startswith(target):
+                continue
+            value, _, note = emitted[0][len(target) :].partition("  #")
+            value = value.strip()
+            try:
+                tree = ast.parse(value, mode="eval")  # the value alone, not its note
+            except SyntaxError:
+                continue
+            if any(isinstance(n, ast.Name) and n.id in own_py for n in ast.walk(tree)):
+                continue
+            note = f"  # SAVEd local;{note}" if note else "  # SAVEd local"
+            out[str(local["name"])] = (pysafe(f"{prefix}__{local['name']}"), value + note)
+        return out
 
     def _is_caller_buffer(self, argument: dict[str, Any]) -> bool:
         """Whether this formal is an OUT array the caller supplies (#36)."""
@@ -728,9 +1168,15 @@ class Subprograms:
         """
         positional: list[str] = []
         keyword: list[str] = []
+        kept = self._kept_outs
         for argument in subprogram["args"]:
             if Statements.is_optional_output(argument):
                 keyword.append(f"want_{argument['name']}=False")
+            elif argument["name"].lower() in kept:
+                # An OUT scalar a path leaves unassigned keeps the caller's
+                # value (gfortran's storage): the caller may hand it in, and
+                # without it the UB-guard zero stands as before.
+                keyword.append(f"{pysafe(argument['name'])}={kept[argument['name'].lower()]}")
             elif self._passes(argument):
                 (keyword if argument["optional"] else positional).append(
                     pysafe(argument["name"]) + ("=None" if argument["optional"] else "")
@@ -755,8 +1201,11 @@ class Subprograms:
         # legal Fortran, and every other mention of the result is renamed.
         result = pysafe(subprogram["result"])
         if subprogram.get("result_dims"):
+            # Each extent is ``ub - lb + 1``, as for any declared array:
+            # ``w(0:n-1)`` holds n elements, not n - 1.
             shape = ", ".join(
-                statements.bound(d["ub"]) if d.get("ub") else "1" for d in subprogram["result_dims"]
+                self._extent(d, statements) if d.get("ub") else "1"
+                for d in subprogram["result_dims"]
             )
             # In the result's own dtype, and returned instead of falling
             # through to the scalar initializers below. Both halves were wrong
@@ -799,6 +1248,8 @@ class Subprograms:
         semantics: Semantics,
         statements: Statements,
         refusals: list[tuple[str, int, int]] | None = None,
+        saved: frozenset[str] = frozenset(),
+        result: list[str] | None = None,
     ) -> list[str]:
         # Policy: a refusal is never a comment. Every site below records its
         # reason (the caller turns them into agent_queue report entries) and
@@ -816,18 +1267,16 @@ class Subprograms:
             for reason in pending:
                 refusals.append((reason, low, high))
 
-        # A routine declared in single precision is refused whole, before
-        # anything of it is emitted. This renderer has no single-precision
-        # arithmetic: every real it spells is a float64, and a body whose
-        # dummies, result, locals or parameters are real(4) would compute
-        # the double where the Fortran rounds to single at every store. The
-        # constants fold already refuses a single-precision *fold* on that
-        # ground; the routine is the same fact at a larger scale (#97).
-        singles = _single_precision_entities(subprogram)
-        if singles:
+        # A routine declared past double precision (``real(qp)``) is refused
+        # whole, before anything of it is emitted: the body would compute the double
+        # where the Fortran carries the wider kind at every store. The kind
+        # is a deferred entity of the tree, and this routine is where it is
+        # used; the rest of the module translates around it.
+        wide = _extended_precision_entities(subprogram)
+        if wide and not statements.wide_locals:
             reason = (
-                f"single-precision subprogram: {', '.join(singles)}; "
-                "this translation has no single-precision arithmetic"
+                f"extended-precision subprogram: {', '.join(wide)}; "
+                "this translation has no arithmetic wider than double precision"
             )
             _emit(
                 [
@@ -838,24 +1287,6 @@ class Subprograms:
             )
             return lines
 
-        # First, because an extent below may be asked of an array whose
-        # lower bound it holds (``ubound(a, 1)`` sizing an automatic local).
-        lines.extend(self._entry_bounds(subprogram, statements))
-
-        # intent(out)-only arguments are NOT parameters (return convention):
-        # the function owns their buffers. Arrays go through
-        # ``undefined_array`` and scalars get the UB-guard zero.
-        for argument in subprogram["args"]:
-            if argument["intent"] != "OUT" or self._is_caller_buffer(argument):
-                # A buffer argument arrives already allocated; allocating a
-                # fresh one here would write the caller's result into an array
-                # the caller never sees.
-                continue
-            pending: list[str] = []
-            _emit(
-                self._out_argument(argument, subprogram, semantics, statements, pending),
-                pending,
-            )
         # Local PARAMETERs, as local assignments (matches Fortran scope).
         own_parameters = frozenset(p["name"].lower() for p in subprogram["local_parameters"])
         # #47: a character parameter is the value the frontend folded and
@@ -867,27 +1298,29 @@ class Subprograms:
             for rec in self.constants.get("local_parameters", ())
         }
         this = str(subprogram.get("name", "")).lower()
-        for parameter in subprogram["local_parameters"]:
+
+        def _parameter(parameter: dict[str, Any]) -> None:
             initializer = parameter.get("init_expr", "0")
             if initializer is None:
-                continue
+                return
             name = pysafe(parameter["name"])
             rec = folded.get((this, parameter["name"].lower()))
             if rec is not None and rec["kind"] == "str":
                 lines.append(f"    {name} = {rec['const']}")
-                continue
+                return
             if rec is not None and str(rec["payload"]).startswith("character expression"):
                 lines.append(
                     f"    {name} = None  # AGENT_QUEUE: local parameter "
                     f"{parameter['name']} ({rec['payload']})"
                 )
-                continue
+                return
             single = (
                 rec is not None and rec["kind"] == "real32" and rec.get("dtype") == "float64"
             ) or (
                 parameter.get("dtype") == "float64"
                 and REAL_TEXT.fullmatch(initializer.strip()) is not None
                 and is_default_real(initializer.strip())
+                and self._default_real() != "float64"
             )
             if single:
                 # ``real(r8), parameter :: prandtl = 0.72``: a default-kind
@@ -902,7 +1335,7 @@ class Subprograms:
                     f"    {name} = np.float64(np.float32('{literal}'))"
                     "  # default-kind literal, stored as the single it is"
                 )
-                continue
+                return
             try:
                 value = self._parameter_value(
                     initializer.strip(), own_parameters, statements, parameter.get("dtype")
@@ -916,112 +1349,94 @@ class Subprograms:
                     ],
                     [reason],
                 )
-                continue
+                return
+            if parameter.get("dtype") == "float32" and not value.startswith(("_f4(", "'", '"')):
+                # a real(4) PARAMETER holds the binary32 its initializer
+                # rounds to, scalar or array (MODIS's ``ice_coefficients =
+                # (/ 0.7432, 4.5563e-3, -2.8697e-5 /)``), not the decimal's double
+                value = f"_f4({value})"
             lines.append(f"    {name} = {value}")
+
+        # A local PARAMETER a dummy's or the result's extent names (``a(n, m)``,
+        # ``t(m * 2)``, ``m = nb + 1``) is defined before anything below reads
+        # that extent -- the result's allocation (``result``, which the caller
+        # hands over in that case), the sequence views, the OUT allocations --
+        # with the parameters its own initializer names (declaration order is
+        # dependency order); the rest follow the allocations as before.
+        extents = self._extent_parameters(subprogram)
+        for parameter in subprogram["local_parameters"]:
+            if parameter["name"].lower() in extents:
+                _parameter(parameter)
+        lines.extend(result or [])
+
+        if self.sequence_views:
+            for argument in subprogram["args"]:
+                lines.extend(self._sequence_view(argument, statements))
+
+        # First, because an extent below may be asked of an array whose
+        # lower bound it holds (``ubound(a, 1)`` sizing an automatic local).
+        lines.extend(self._entry_bounds(subprogram, statements))
+
+        # intent(out)-only arguments are NOT parameters (return convention):
+        # the function owns their buffers. Arrays go through
+        # ``undefined_array`` and scalars get the UB-guard zero.
+        kept = self._kept_outs
+        for argument in subprogram["args"]:
+            if argument["intent"] != "OUT" or self._is_caller_buffer(argument):
+                # A buffer argument arrives already allocated; allocating a
+                # fresh one here would write the caller's result into an array
+                # the caller never sees.
+                continue
+            if argument["name"].lower() in kept:
+                continue  # a parameter whose default is the UB-guard zero
+
+            pending: list[str] = []
+            _emit(
+                self._out_argument(argument, subprogram, semantics, statements, pending),
+                pending,
+            )
+        for parameter in subprogram["local_parameters"]:
+            if parameter["name"].lower() not in extents:
+                _parameter(parameter)
         parameter_names = {p["name"] for p in subprogram["local_parameters"]}
-        kept: list[str] = []
         for local in subprogram["locals"]:
-            if local["name"] in parameter_names:
+            if local["name"] in parameter_names or local["name"] in saved:
+                continue  # a SAVEd local is initialised once, at module level
+            if local["name"].lower() in statements.wide_locals:
+                # Never carried as a double: every statement naming it is a
+                # refusal, and the name is bound to nothing a number can use.
+                lines.append(f"    {pysafe(local['name'])} = None  # extended-precision local")
                 continue
             if self._types_an_intrinsic(local, statements):
                 continue
             pending = []
-            emitted = self._local(local, semantics, statements, pending)
-            if kept_between_calls(local) and not pending:
-                kept.extend(emitted)
-                continue
-            _emit(emitted, pending)
-        if statements.names.saved:
-            lines.extend(self._saved_locals(subprogram, kept))
+            _emit(self._local(local, semantics, statements, pending), pending)
         return lines
 
     @staticmethod
-    def _entry_bounds(subprogram: dict[str, Any], statements: Statements) -> list[str]:
-        """The lower bounds of the explicit-shape dummies and automatic
-        locals that the body could move, read into locals on entry.
-
-        ``real(8), intent(in) :: a(-n:n)`` of an ``intent(inout) :: n``: the
-        bounds are n's value on entry, whatever the body later stores in n
-        (F2018 10.1.11), and ``a(0)`` after ``n = n + 1`` is still the middle
-        element. Spelled from the text at each use, it was ``a(1)``
-        (FNP-D0049). ``Expressions.capture_bounds`` says which, and makes
-        every later subscript and inquiry read the local. A bound the
-        emitter cannot spell is left to refuse where it is used.
-        """
-        expressions = statements.expressions
-        semantics = statements.semantics
-        lines: list[str] = []
-        for entity in [*subprogram["args"], *(subprogram.get("locals") or ())]:
-            name = str(entity["name"]).lower()
-            dims = entity.get("dims")
-            if not dims or name in expressions.allocated_bounds:
-                continue
-            if not any(captured(d.get("lb"), semantics) for d in dims):
-                continue
-            try:
-                spelled = [
-                    expressions.bound(str(d["lb"])) if captured(d.get("lb"), semantics) else ""
-                    for d in dims
-                ]
-            except REFUSED:
-                continue
-            bounds, assignments = expressions.capture_bounds(name, dims, spelled)
-            expressions.allocated_bounds[name] = bounds
-            lines.extend(f"    {assignment}" for assignment in assignments)
-        return lines
-
-    @staticmethod
-    def _saved_locals(subprogram: dict[str, Any], initializers: list[str]) -> list[str]:
-        """The initialization of the locals kept between calls, on the first
-        call only.
-
-        A local with an initializer, or named by SAVE or DATA, keeps its
-        value from one call to the next (F2018 8.5.16); ``integer :: calls
-        = 0`` counts the calls. Re-initialized at every entry, as every
-        other local is, ``calls = calls + 1`` answered 1 on the second call
-        where gfortran answers 2 (FNP-D0014). Such a local is a module
-        global instead (``Names.saved``), and its initializer -- the
-        declaration's value, or the UB-guard one -- runs when the marker
-        global says the subprogram has not run before. ``_fresh`` is that
-        answer, which a DATA block of such a local asks as well.
-        """
-        marker = saved_global(subprogram)
-        return [
-            f"    _fresh = {marker!r} not in globals()",
-            "    if _fresh:",
-            f"        {marker} = True",
-            *(f"    {line}" for line in initializers),
-        ]
-
-    @staticmethod
-    def _data_block(statement: Any, statements: Statements) -> list[str]:
-        """A DATA statement's assignments: every call, or the first only.
-
-        DATA initializes what it names once, before the first call, and the
-        objects are SAVEd by it. For objects the body never changes, running
-        the assignments at every entry is the same thing; for ones it does
-        change, they run under ``_fresh`` with the rest of the kept locals'
-        initialization. A statement naming both kinds would need splitting,
-        and is refused.
-        """
-        kept = statements.names.saved
-        objects: set[str] = set()
-        for group in walk(statement, f03.Data_Stmt_Object_List):
-            objects.update(str(r.children[0]).lower() for r in walk(group, f03.Part_Ref))
-            objects.update(
-                str(item).lower()
-                for item in getattr(group, "children", ())
-                if isinstance(item, f03.Name)
-            )
-        changed = objects & set(kept)
-        if not changed:
-            return statements.data_statement(statement, 1)
-        if changed != objects:
-            raise NoRule(
-                f"DATA initializes {', '.join(sorted(changed))}, which the body changes, "
-                f"beside {', '.join(sorted(objects - changed))}, which it does not"
-            )
-        return ["    if _fresh:", *statements.data_statement(statement, 2)]
+    def _extent_parameters(
+        subprogram: dict[str, Any], dims: list[dict[str, Any]] | None = None
+    ) -> frozenset[str]:
+        """The local PARAMETERs that ``dims`` name -- by default a dummy's
+        bounds and the result's -- and those their own initializers name
+        (COSP2's ``cosp_cldfrac``: ``lidarcldtemp(Npoints, Ntemp, 5)``,
+        ``Ntemp = 40`` local), lower-cased."""
+        initializers = {
+            str(p["name"]).lower(): str(p.get("init_expr") or "")
+            for p in subprogram["local_parameters"]
+        }
+        if dims is None:
+            dims = [d for argument in subprogram["args"] for d in argument.get("dims") or []]
+            dims += subprogram.get("result_dims") or []
+        named: set[str] = set()
+        texts = [f"{d.get('lb') or ''} {d.get('ub') or ''}" for d in dims]
+        while texts:
+            for word in re.findall(r"[A-Za-z_]\w*", texts.pop()):
+                name = word.lower()
+                if name in initializers and name not in named:
+                    named.add(name)
+                    texts.append(initializers[name])
+        return frozenset(named)
 
     @staticmethod
     def _types_an_intrinsic(local: dict[str, Any], statements: Statements) -> bool:
@@ -1051,26 +1466,36 @@ class Subprograms:
         use-imported one, a companion's global. Anything else leaves the
         component None in the factory rather than a guessed size.
         """
+        tables = (
+            {p["name"]: p["name"].upper() for p in self.record["module_parameters"]},
+            self.use_parameters,
+            self.companion_globals,
+        )
+
+        def constant(text: str) -> str | None:
+            # digits, + - * and parentheses over constants reachable here
+            # (``state(0:blockSize - 1)``): anything else is no extent
+            out = []
+            for token in re.findall(r"[a-z_]\w*|\d+|\S", text.strip().lower()):
+                if re.fullmatch(r"\d+|[-+*()]", token):
+                    out.append(token)
+                    continue
+                found = next((t[token] for t in tables if token in t), None)
+                if found is None or not re.fullmatch(r"[a-z_]\w*", token):
+                    return None
+                out.append(found)
+            return " ".join(out) or None
+
         extents = []
         for dim in component.get("dims") or []:
-            if dim.get("lb") not in (None, "1") or not dim.get("ub"):
+            if not dim.get("ub"):
                 return None
-            text = dim["ub"].strip().lower()
-            if re.fullmatch(r"\d+", text):
-                extents.append(text)
-                continue
-            if not re.fullmatch(r"[a-z_]\w*", text):
+            ub = constant(dim["ub"])
+            lb = constant(dim["lb"]) if dim.get("lb") not in (None, "1") else "1"
+            if ub is None or lb is None:
                 return None
-            for table in (
-                {p["name"]: p["name"].upper() for p in self.record["module_parameters"]},
-                self.use_parameters,
-                self.companion_globals,
-            ):
-                if text in table:
-                    extents.append(table[text])
-                    break
-            else:
-                return None
+            # an explicit lower bound is the extent's: ``0:n-1`` holds n
+            extents.append(ub if lb == "1" else f"({ub}) - ({lb}) + 1")
         return ", ".join(extents) or None
 
     def _out_argument(
@@ -1085,7 +1510,25 @@ class Subprograms:
             refusals = []
         name = pysafe(argument["name"])
         if argument.get("optional"):
-            if argument.get("dims"):
+            dims = argument.get("dims")
+            if dims and all(d["ub"] is not None for d in dims):
+                # A present optional is the actual: an array of the declared
+                # shape the body may define (MFC's ``Re_K(2)``, set to the
+                # default before anything reads it). Storage when the caller
+                # wants it, ``None`` when absent -- an absent one is never
+                # referenced. It was ``None`` either way, and the first
+                # ``re_k[...] = ...`` of a present one raised.
+                try:
+                    shape = ", ".join(self._extent(d, statements) for d in dims)
+                    dtype = allocated_dtype(argument["dtype"])
+                except REFUSED:
+                    return [f"    {name} = None  # optional OUT: may not be assigned"]
+                storage = undefined_array(self, f"({shape},)", dtype)
+                return [
+                    f"    {name} = {storage} if want_{argument['name']} else None"
+                    "  # optional OUT: the actual's storage when present"
+                ]
+            if dims:
                 value = "None"
             elif argument["dtype"] in ("float64", "float32"):
                 value = "0.0"
@@ -1209,9 +1652,7 @@ class Subprograms:
     ) -> list[str]:
         if refusals is None:
             refusals = []
-        # The local's emitted name: its own, or the module global that keeps
-        # it between calls.
-        name = statements.names.symbol(local["name"])
+        name = pysafe(local["name"])
         dims = local.get("dims")
         if dims:
             if any(d["ub"] is None for d in dims):
@@ -1236,21 +1677,11 @@ class Subprograms:
                 if filled is not None:
                     return [f"    {name} = {filled}"]
             initializer = local.get("init_expr")
-            if (
-                initializer
-                and local["dtype"] in ("float64", "float32", "int32", "int64")
-                and str(initializer).strip().startswith("[")
-            ):
-                # ``real(wp),dimension(7) :: c = [ ... ]``: a declared array
-                # whose value is a lookup table, not the UB-guard zeros the
-                # bare-array branch would leave. Rendered like a local
-                # parameter so its literals carry the compiler's precision.
-                own = frozenset(p["name"].lower() for p in semantics.subprogram["local_parameters"])
-                try:
-                    value = self._parameter_value(str(initializer).strip(), own, statements)
-                except REFUSED:
-                    value = None
-                if value is not None and value.startswith("np.array("):
+            if initializer and local["dtype"] in ("float64", "float32", "int32", "int64", "bool"):
+                value = self._initialised_array(
+                    str(initializer).strip(), local["dtype"], shape, semantics, statements
+                )
+                if value is not None:
                     return [f"    {name} = {value}  # declared initializer"]
             try:
                 dtype = allocated_dtype(local["dtype"])
@@ -1307,26 +1738,50 @@ class Subprograms:
             return [f"    {name} = {self._blank(local, statements)}"]
         return []
 
-    @staticmethod
-    def _blank(entity: dict[str, Any], statements: Statements) -> str:
-        """The UB-guard value of a CHARACTER scalar: its length in blanks.
+    def _initialised_array(
+        self,
+        text: str,
+        dtype: str,
+        shape: str,
+        semantics: Semantics,
+        statements: Statements,
+    ) -> str | None:
+        """A local array declared with an initializer, as that array.
 
-        A ``character(len=10)`` variable holds ten characters whether or not
-        it has been assigned, and ``len`` of it is 10 before the first store
-        as after it (FNP-D0021). A declared initializer that is a character
-        literal is that literal, fitted to the length; a length nothing
-        here can evaluate keeps the empty string it always had.
+        ``real(wp),dimension(7) :: c = [ ... ]`` and NJOY's
+        ``real(kr),dimension(8)::xg=(/.../)``, ``dimension(10,4)::qw=
+        reshape((/.../),(/10,4/))`` are lookup tables, not the UB-guard zeros
+        the bare-array branch would leave: gnrl summed its quadrature weights
+        as zeros and returned 0.0 on every recorded call. Either constructor
+        spelling is one ``[ ... ]`` constructor, rendered like a local
+        parameter so its literals carry the compiler's precision; a
+        constructor under a call or an expression (``reshape``) goes the
+        parameter's parse path; a scalar initializer fills the whole array
+        (``dimension(5) :: w = 1``). The array is built at the declared
+        dtype. (Fortran also SAVEs such a local, which a table the body never
+        writes does not need.) ``None`` -- the zeros, as before -- where the
+        initializer has no rendering.
         """
-        length = statements.character_length(entity["name"])
-        initializer = str(entity.get("init_expr") or "").strip()
-        value = ""
-        if CHARACTER_LITERAL.fullmatch(initializer):
-            value = initializer[1:-1].replace(initializer[0] * 2, initializer[0])
-        if length is None:
-            return repr(value)
-        if length.isdigit():
-            return repr(value.ljust(int(length))[: int(length)])
-        return f"({value!r}).ljust({length})[:{length}]"
+        whole = ARRAY_CONSTRUCTOR.fullmatch(text)
+        # One constructor, not an expression over two: ``(/1,2/) + (/3,4/)``
+        # also spans ``(/`` to ``/)``, and its "body" holds the others'.
+        if whole is not None and "(/" not in whole.group(1) and "/)" not in whole.group(1):
+            text = f"[{whole.group(1)}]"
+        own = frozenset(p["name"].lower() for p in semantics.subprogram["local_parameters"])
+        try:
+            value = self._parameter_value(text, own, statements, dtype)
+            spelled = allocated_dtype(dtype)
+        except REFUSED:
+            return None
+        if "(/" not in text and "[" not in text:
+            return f"np.full(({shape},), {value}, dtype={spelled})"
+        if text.startswith("[") and not value.startswith("np.array("):
+            return None
+        if value.endswith(f", dtype={spelled})") or (
+            dtype == "float64" and value.startswith("np.array([") and value.endswith("])")
+        ):
+            return value
+        return f"np.array({value}, dtype={spelled})"
 
     def _parameter_value(
         self,
@@ -1348,7 +1803,7 @@ class Subprograms:
         it was wrong.
         """
         spelled = self._token_parameter_value(
-            text, local_parameters, getattr(self, "companion_globals", None)
+            text, local_parameters, getattr(self, "companion_globals", None), self._default_real()
         )
         if str(dtype or "").startswith("complex"):
             # ``complex(kind = k), parameter :: i = (0.0_k, 1.0_k)``: the
@@ -1398,7 +1853,10 @@ class Subprograms:
 
     @staticmethod
     def _token_parameter_value(
-        text: str, local_parameters: frozenset[str], companion_globals: dict[str, str] | None = None
+        text: str,
+        local_parameters: frozenset[str],
+        companion_globals: dict[str, str] | None = None,
+        default_real: str = "float32",
     ) -> str:
         """A local parameter's initializer, rendered from its source text.
 
@@ -1434,11 +1892,18 @@ class Subprograms:
                 return f"np.array([{', '.join(items)}])"
             if all(re.fullmatch(r"-?\d+", item.strip()) for item in items):
                 return f"np.array([{', '.join(items)}], dtype=np.int32)"
+            # An item naming a constant is spelled as the token pass spells
+            # any other: CISM's ``glissade_flow_factor`` has ``use
+            # glimmer_physcon, only: arrmlh, ...`` in its own body and
+            # ``arrfact = (/ arrmlh, arrmll, -actenh / gascon, ... /)``, and
+            # the bare ``arrmlh`` the constructor kept was a NameError beside
+            # the ``ARRMLH`` the use-imported constants bind.
+            items = [IDENTIFIER.sub(case_of, item) for item in items]
             return f"np.array([{', '.join(items)}])"
 
         bracketed = NEWFORM_ARRAY.fullmatch(text.strip())
         if bracketed:
-            literal = _literal_array(bracketed.group(1))
+            literal = _literal_array(bracketed.group(1), default_real)
             if literal is not None:
                 return literal
 
@@ -1497,7 +1962,31 @@ class Subprograms:
             node = f03.Expr(text)
         except Exception as exc:  # fparser raises its own hierarchy
             raise NoRule(f"initializer does not parse: {exc}") from exc
-        rendered = statements.expressions.render(node)
+        # A literal of a declaration's initializer was never hoisted (the
+        # hoisting reads the executable part): CARMA sulfhetnucrate's
+        # ``real(kind=f) :: FM = cos(50._f * DEG2RAD)`` was emitted 0.0 with
+        # a note, a wrong value in silence. Spelled where it stands, at its kind.
+        names = statements.expressions.names
+        added = []
+        for literal in walk(node, (f03.Real_Literal_Constant, f03.Int_Literal_Constant)):
+            spelled_literal = str(literal)
+            if spelled_literal in names.literals:
+                continue
+            base = spelled_literal.split("_")[0]
+            if isinstance(literal, f03.Real_Literal_Constant):
+                kind = statements.semantics.declared_dtype(literal)
+                if kind not in ("float32", "float64"):
+                    continue
+                exact = base.lower().replace("d", "e")
+                names.literals[spelled_literal] = f"np.{kind}({exact!r})"
+            else:
+                names.literals[spelled_literal] = str(int(base))
+            added.append(spelled_literal)
+        try:
+            rendered = statements.expressions.render(node)
+        finally:
+            for spelled_literal in added:
+                del names.literals[spelled_literal]
         if rendered.startswith("[") and rendered.endswith("]"):
             rendered = f"np.array({rendered})"
         if not _is_expression(rendered):
@@ -1505,6 +1994,39 @@ class Subprograms:
         return rendered
 
     # -- declared extents -----------------------------------------------------
+
+    def _sequence_view(self, argument: dict[str, Any], statements: Statements) -> list[str]:
+        """Sequence association: an explicit-shape rank-1 dummy is the leading
+        elements of its actual, which may be longer. CVMix's
+        ``cvmix_update_wrap(old_vals, nlev, ..., Tdiff_out, ...)`` declares
+        ``Tdiff_out(nlev+1)`` and is handed a driver's ``max_nlev+1`` column:
+        the body assigning ``Tdiff_out = new_Tdiff`` broadcast ``(123,)`` into
+        ``(151,)``. The body works on the view of the leading elements, which
+        writes through to the actual; the whole actual is what goes back
+        (``Statements.sequence_full``), the caller rebinding its name to it.
+        Assumed-shape, assumed-size, allocatable and pointer dummies, and an
+        OUT array the function allocates itself, keep their actual."""
+        dims = argument.get("dims") or []
+        if len(dims) != 1 or argument.get("allocatable") or argument.get("pointer"):
+            return []
+        if str(argument.get("dtype")) not in ("float64", "float32", "int32", "bool"):
+            return []
+        if argument.get("intent") == "OUT" and not self._is_caller_buffer(argument):
+            return []
+        if str(dims[0].get("ub") or "").strip() in ("", "*", ":"):
+            return []
+        try:
+            extent = self._extent(dims[0], statements)
+        except REFUSED:
+            return []
+        name = pysafe(argument["name"])
+        held = f"_f_whole_{name}"
+        statements.sequence_full[name] = held
+        return [
+            f"    {held} = {name}",
+            f"    if {name} is not None and np.ndim({name}) == 1 and np.size({name}) > ({extent}):",
+            f"        {name} = {name}[: ({extent})]",
+        ]
 
     @staticmethod
     def _extent(dim: dict[str, Any], statements: Statements) -> str:
@@ -1516,6 +2038,62 @@ class Subprograms:
         if lower in (None, "1", ":"):
             return upper
         return f"({upper}) - ({statements.bound(lower)}) + 1"
+
+    @staticmethod
+    def _entry_bounds(subprogram: dict[str, Any], statements: Statements) -> list[str]:
+        """The lower bounds of the explicit-shape dummies and automatic
+        locals that the body could move, read into locals on entry.
+
+        ``real(8), intent(in) :: a(-n:n)`` of an ``intent(inout) :: n``: the
+        bounds are n's value on entry, whatever the body later stores in n
+        (F2018 10.1.11), and ``a(0)`` after ``n = n + 1`` is still the middle
+        element. Spelled from the text at each use, it was ``a(1)``
+        (FNP-D0049). ``Expressions.capture_bounds`` says which, and makes
+        every later subscript and inquiry read the local. A bound the
+        emitter cannot spell is left to refuse where it is used.
+        """
+        expressions = statements.expressions
+        semantics = statements.semantics
+        lines: list[str] = []
+        for entity in [*subprogram["args"], *(subprogram.get("locals") or ())]:
+            name = str(entity["name"]).lower()
+            dims = entity.get("dims")
+            if not dims or name in expressions.allocated_bounds:
+                continue
+            if not any(captured(d.get("lb"), semantics) for d in dims):
+                continue
+            try:
+                spelled = [
+                    expressions.bound(str(d["lb"])) if captured(d.get("lb"), semantics) else ""
+                    for d in dims
+                ]
+            except REFUSED:
+                continue
+            bounds, assignments = expressions.capture_bounds(name, dims, spelled)
+            expressions.allocated_bounds[name] = bounds
+            lines.extend(f"    {assignment}" for assignment in assignments)
+        return lines
+
+    @staticmethod
+    def _blank(entity: dict[str, Any], statements: Statements) -> str:
+        """The UB-guard value of a CHARACTER scalar: its length in blanks.
+
+        A ``character(len=10)`` variable holds ten characters whether or not
+        it has been assigned, and ``len`` of it is 10 before the first store
+        as after it (FNP-D0021). A declared initializer that is a character
+        literal is that literal, fitted to the length; a length nothing
+        here can evaluate keeps the empty string it always had.
+        """
+        length = statements.character_length(entity["name"])
+        initializer = str(entity.get("init_expr") or "").strip()
+        value = ""
+        if CHARACTER_LITERAL.fullmatch(initializer):
+            value = initializer[1:-1].replace(initializer[0] * 2, initializer[0])
+        if length is None:
+            return repr(value)
+        if length.isdigit():
+            return repr(value.ljust(int(length))[: int(length)])
+        return f"({value!r}).ljust({length})[:{length}]"
 
     @classmethod
     def _automatic_extent(cls, dim: dict[str, Any], statements: Statements) -> str:
@@ -1542,9 +2120,233 @@ class Subprograms:
         return f"max(0, {extent})"
 
 
+SAVED_DTYPES = frozenset(
+    {"float32", "float64", "int32", "int64", "bool", "complex64", "complex128", "str"}
+)
+
+
+class _SavedNotKept(Exception):
+    """The emitted function could not be rewritten to keep its SAVEd locals."""
+
+
+def _rename_saved(lines: list[str], renames: dict[str, str]) -> bool:
+    """Rename every reference to a SAVEd local in the emitted function.
+
+    ``lines`` is one function; each ``Name`` whose id is a key of
+    ``renames`` becomes its module-level name, in place, so the line count
+    and every marker stay where the report put them. False where the text
+    does not parse or a nested scope rebinds the name (``nonlocal``), and
+    the local is then left per-call."""
+    physical: list[tuple[int, int]] = []
+    split = [line.split("\n") for line in lines]
+    for at, pieces in enumerate(split):
+        physical.extend((at, k) for k in range(len(pieces)))
+    try:
+        tree = ast.parse("\n".join(lines))
+    except SyntaxError:
+        return False
+    edits: dict[tuple[int, int], list[tuple[int, int, str]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Nonlocal) and set(node.names) & set(renames):
+            return False
+        if isinstance(node, ast.Name) and node.id in renames:
+            where = physical[node.lineno - 1]
+            edits.setdefault(where, []).append(
+                (node.col_offset, node.end_col_offset or 0, renames[node.id])
+            )
+    for (at, k), spans in edits.items():
+        text = split[at][k].encode()
+        for start, end, new in sorted(spans, reverse=True):
+            text = text[:start] + new.encode() + text[end:]
+        split[at][k] = text.decode()
+    for at, pieces in enumerate(split):
+        lines[at] = "\n".join(pieces)
+    return True
+
+
+def _nests_too_deep(lines: list[str]) -> bool:
+    """Whether Python refuses these lines for static block nesting.
+
+    Only a function that opened a goto region can reach the limit in
+    practice, so only one that did is compiled.
+    """
+    if not any("_FGoto" in line for line in lines):
+        return False
+    try:
+        compile("\n".join(lines), "<subprogram>", "exec")
+    except SyntaxError as error:
+        return "too many statically nested blocks" in str(error)
+    return False
+
+
 def _specification(node: Any) -> Any:
     """A subprogram's specification part, or an empty list if it has none."""
     return next((c for c in node.children if isinstance(c, f03.Specification_Part)), [])
+
+
+_OUT_ZEROS = {"float64": "0.0", "float32": "0.0", "int32": "0", "int64": "0", "bool": "False"}
+_LEAVES = (f03.Return_Stmt, f03.Goto_Stmt, f03.Computed_Goto_Stmt, f03.Arithmetic_If_Stmt)
+
+
+def _scalar_outs_left_unassigned(subprogram: dict[str, Any], node: Any) -> dict[str, str]:
+    """Each non-optional INTENT(OUT) scalar of intrinsic type a path through
+    the body may leave unassigned, with its UB-guard zero.
+
+    gfortran passes the actual by reference and a path that never assigns
+    the dummy leaves the caller's storage as it was: FATES's
+    ``LeafLayerPhotosynthesis`` returns early in the dark (``par_abs <
+    nearzero``) before ``ci`` is assigned, and its Python driver reads back
+    the ``c_double`` it reuses, so the dark call reports the previous call's
+    ``ci``. Such a scalar is a keyword parameter of the translation (a caller
+    that holds the actual's value hands it in; the default is the zero the
+    prologue gave it before).
+
+    Definitely assigned means an assignment to the name among the execution
+    part's top-level statements before any statement that may leave the body
+    or jump (RETURN, GO TO, arithmetic IF, at any depth). Anything else -- an
+    assignment only inside a branch, a CALL that may define it -- counts as
+    possibly unassigned: the keyword only adds the caller's value as a start.
+    """
+    wanted = {
+        str(a["name"]).lower(): _OUT_ZEROS[str(a["dtype"])]
+        for a in subprogram.get("args") or ()
+        if a.get("intent") == "OUT"
+        and not a.get("optional")
+        and not a.get("dims")
+        and str(a.get("dtype")) in _OUT_ZEROS
+    }
+    if not wanted:
+        return {}
+    assigned: set[str] = set()
+    for part in (c for c in node.children if isinstance(c, f03.Execution_Part)):
+        for statement in part.children:
+            if isinstance(statement, f03.Assignment_Stmt):
+                target = str(statement.children[0]).strip().lower()
+                if target in wanted:
+                    assigned.add(target)
+                continue
+            if isinstance(statement, _LEAVES) or walk(statement, _LEAVES):
+                break
+    return {name: zero for name, zero in wanted.items() if name not in assigned}
+
+
+_EQUIVALENCED_DTYPES = {"float64": 8, "int32": 4, "int64": 8, "complex128": 16}
+
+
+def _equivalenced_locals(
+    subprogram: dict[str, Any], node: Any, prefix: str
+) -> tuple[list[str], dict[str, str]]:
+    """``(buffer lines, {local: its view})`` for the subprogram's local arrays
+    an EQUIVALENCE associates (QUADPACK's d1mach: ``REAL(8) DMACH(5)`` with
+    the INTEGER pairs ``SMALL(2)``, ``LARGE(2)``, ..., one statement per
+    pair, the IEEE test reading DMACH(1)'s bit pattern through SMALL).
+
+    The sets that share a name are one storage sequence: one byte buffer of
+    the module, ``<sub>__eqv<k>``, and each member a view of its own type at
+    its byte offset, so a store through one name is read through the others
+    as in Fortran. A storage sequence with a SAVEd member is static (gfortran
+    keeps the whole sequence), so the buffer is module state for every
+    member. Only explicit-shape arrays of literal extents and literal
+    subscripts, of the kinds listed, are laid out; a sequence with anything
+    else is left as it was (each name its own storage)."""
+    from recast.fortran.state import _equivalence_sets
+
+    sets = _equivalence_sets(_specification(node))
+    if not sets:
+        return [], {}
+    locals_ = {str(x["name"]).lower(): x for x in subprogram.get("locals") or ()}
+
+    def layout(name: str) -> tuple[int, list[int], list[int]] | None:
+        local = locals_.get(name)
+        if local is None or local.get("allocatable") or local.get("pointer"):
+            return None
+        size = _EQUIVALENCED_DTYPES.get(str(local.get("dtype")))
+        dims = local.get("dims") or []
+        if size is None or not dims:
+            return None
+        try:
+            lower = [int(str(d.get("lb") or "1")) for d in dims]
+            shape = [int(str(d["ub"])) - lb + 1 for d, lb in zip(dims, lower, strict=True)]
+        except (TypeError, ValueError):
+            return None
+        return size, lower, shape
+
+    def element(name: str, subscripts: list[str]) -> int | None:
+        found = layout(name)
+        if found is None:
+            return None
+        size, lower, shape = found
+        if not subscripts:
+            return 0
+        if len(subscripts) != len(shape):
+            return None
+        offset, stride = 0, 1
+        for text, lb, extent in zip(subscripts, lower, shape, strict=True):
+            try:
+                offset += (int(text) - lb) * stride
+            except ValueError:
+                return None
+            stride *= extent
+        return offset * size
+
+    # union of the sets over shared names, each member's base byte offset
+    pending = [list(s) for s in sets]
+    sequences: list[dict[str, int]] = []
+    while pending:
+        group = [pending.pop(0)]
+        base: dict[str, int] = {group[0][0][0]: 0}
+        absorbed = True
+        while absorbed:
+            for members in group:
+                anchor = next(((n, s) for n, s in members if n in base), None)
+                if anchor is None:
+                    continue
+                offsets = [element(n, s) for n, s in members]
+                if any(o is None for o in offsets):
+                    return [], {}  # a member it cannot lay out: left as it was
+                point = base[anchor[0]] + offsets[members.index(anchor)]  # type: ignore[operator]
+                for (n, _), o in zip(members, offsets, strict=True):
+                    if base.setdefault(n, point - o) != point - o:  # type: ignore[operator]
+                        return [], {}  # an inconsistent association: left as it was
+            touching = [m for m in pending if any(n in base for n, _ in m)]
+            absorbed = bool(touching)
+            for members in touching:
+                pending.remove(members)
+                group.append(members)
+        sequences.append(base)
+    lines: list[str] = []
+    views: dict[str, str] = {}
+    for k, base in enumerate(sequences, start=1):
+        low = min(base.values())
+        ends = []
+        for n, b in base.items():
+            size, _, shape = layout(n)  # type: ignore[misc]
+            count = 1
+            for e in shape:
+                count *= e
+            ends.append(b - low + size * count)
+        buffer = f"{prefix}__eqv{k}"
+        lines.append(
+            f"{buffer} = np.zeros(({max(ends)},), dtype=np.uint8)"
+            "  # an EQUIVALENCE storage sequence: each name a view"
+        )
+        for n, b in sorted(base.items()):
+            size, _, shape = layout(n)  # type: ignore[misc]
+            count = 1
+            for e in shape:
+                count *= e
+            dtype = {
+                "float64": "np.float64",
+                "int32": "np.int32",
+                "int64": "np.int64",
+                "complex128": "np.complex128",
+            }[str(locals_[n]["dtype"])]
+            start = b - low
+            views[n] = (
+                f"{buffer}[{start}:{start + size * count}].view({dtype})"
+                f".reshape({tuple(shape)!r}, order='F')"
+            )
+    return lines, views
 
 
 def _is_elemental(subprogram: dict[str, Any]) -> bool:

@@ -6,7 +6,18 @@ have to say.
 
 from __future__ import annotations
 
+import os
+import platform
+
 import pytest
+
+# The emitted JAX package pins this itself: with FMA3 available XLA contracts
+# ``a * b + c`` and the byte-for-byte comparisons differ in the last bit. Set
+# before any test imports jax, which reads it once.
+if platform.machine().lower() in ("x86_64", "amd64") and "xla_cpu_max_isa" not in os.environ.get(
+    "XLA_FLAGS", ""
+):
+    os.environ["XLA_FLAGS"] = f"{os.environ.get('XLA_FLAGS', '')} --xla_cpu_max_isa=AVX".strip()
 
 
 @pytest.fixture(autouse=True)

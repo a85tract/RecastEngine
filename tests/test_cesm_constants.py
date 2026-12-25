@@ -350,15 +350,20 @@ def test_the_search_path_is_indexed_once_per_revision(tmp_path: Path) -> None:
     assert render(edited["n"]["expr"], **plain) == "4"
 
 
-@pytest.mark.xfail(strict=True, raises=UnsupportedExpression, reason="logical literal initializer")
-def test_a_logical_parameter_is_not_resolved_yet(tmp_path: Path) -> None:
+def test_a_logical_parameter_is_resolved_to_a_bool(tmp_path: Path) -> None:
     """``logical, parameter :: l_diag = .false.`` is common in CLUBB's flag
-    modules; the resolver refuses the literal today. When it does not, this
-    turns green and the mark comes off."""
+    modules (and CISM's ``oldglide``); the resolver used to refuse the
+    literal, and this test carried the xfail mark until it did not."""
     (tmp_path / "flags.f90").write_text(
         "module flags\n  implicit none\n  logical, parameter :: l_diag = .false.\nend module\n"
     )
-    resolve(["l_diag"], [tmp_path / "flags.f90"])
+    from recast.fortran.expr import render
+
+    (record,) = resolve(["l_diag"], [tmp_path / "flags.f90"])
+    assert record["dtype"] == "logical" and record["kind_dtype"] == "bool"
+    assert record["expr"].kind == "bool" and record["expr"].text == "false"
+    plain = {"real": str, "real32": str, "integer": str, "name": str, "call": None, "dtype": str}
+    assert render(record["expr"], **plain) == "False"
 
 
 @pytest.mark.xfail(strict=True, raises=UnsupportedExpression, reason="concatenation")

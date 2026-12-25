@@ -1201,3 +1201,175 @@ def test_a_module_that_stood_nothing_in_carries_no_such_note(
     unit, facts = analyzed
     candidate = NumpyTranslation().apply(unit, facts, config_for(root))
     assert "references" not in candidate.notes
+
+
+KEYWORD_COMPONENTS = """\
+module wadat_mod
+  implicit none
+  type wadat_t
+    real(8), pointer :: as(:) => null()
+    real(8), pointer :: len(:,:) => null()
+    real(8), pointer :: cy(:) => null()
+  end type wadat_t
+  type(wadat_t), allocatable, target :: wadats(:)
+  real(8), pointer :: as(:) => null()
+contains
+  subroutine dim_a(imod, nsea, ntri)
+    integer, intent(in) :: imod, nsea, ntri
+    allocate(wadats(imod)%as(0:nsea), wadats(imod)%len(ntri, 3), wadats(imod)%cy(nsea))
+    wadats(imod)%cy = 0.d0
+    wadats(imod)%as = 1.d0
+    wadats(imod)%len = 2.d0
+  end subroutine dim_a
+  subroutine set_a(imod)
+    integer, intent(in) :: imod
+    as => wadats(imod)%as
+  end subroutine set_a
+end module wadat_mod
+"""
+
+
+def test_a_component_named_after_a_keyword_is_allocated_under_its_pysafe_name(
+    tmp_path: Path,
+) -> None:
+    """WW3's ``w3adatmd`` allocates ``wadats(imod)%as``; the ALLOCATE emitter
+    spelled the target ``wadats(imod).as`` -- a call-shaped subscript and a
+    keyword -- and the whole emitted module failed to parse. The target is
+    spelled by the same renderer as every other reference to the component."""
+    import ast as pyast
+
+    (tmp_path / "wadat_mod.f90").write_text(KEYWORD_COMPONENTS)
+    frontend = FortranFrontend()
+    unit = next(u for u in frontend.discover(tmp_path) if u.uid == "fortran:wadat_mod")
+    facts = frontend.analyze(unit, tmp_path)
+    candidate = NumpyTranslation().apply(unit, facts, {"root": tmp_path})
+    module = candidate.files[Path("wadat_mod_numpy.py")].decode()
+    pyast.parse(module)
+    assert "wadats(imod)" not in module
+    assert "wadats[imod - 1].as_ = " in module
+    assert "wadats[imod - 1].len_ = " in module
+    assert "wadats[imod - 1].cy = " in module
+    assert ".as = " not in module and ".len = " not in module
+    # The read/write check sees the same names the source has.
+    from recast.executors.local import LocalExecutor
+    from recast.model import Confidence
+    from recast.verify.rwset import ReadWriteSetVerifier
+
+    verdict = ReadWriteSetVerifier().check(unit, candidate, tmp_path, LocalExecutor(), {})
+    assert verdict.confidence is not Confidence.FAILED, verdict.detail
+
+
+FOLDED_CONSTANTS = """\
+module cosp_kinds
+  implicit none
+  integer, parameter :: dp = selected_real_kind(15, 307)
+  integer, parameter :: sp = selected_real_kind(p=6, r=37)
+  integer, parameter :: wp = sp
+end module cosp_kinds
+
+module cosp_constants
+  use cosp_kinds, only: wp, dp
+  implicit none
+  logical, parameter :: oldglide = .false.
+  logical, parameter :: use_it = .true.
+  real(wp), parameter :: pi = acos(-1.0_wp)
+  real(dp), parameter :: pi_d = acos(-1.0_dp)
+  real(wp), parameter :: half_pi = asin(1.0_wp)
+  real(wp), parameter :: tau_bounds(4) = (/0.0, 0.3, 1.3, 10000./)
+  real(dp), parameter :: mix_edges(3) = (/-1., 0.01_dp, 2/)
+  integer, parameter :: bins(3) = [1, 2, 3]
+  real(wp), parameter :: nested(3) = (/1.0, (/2.0, 3.0/)/)
+end module cosp_constants
+"""
+
+
+def _folded(tmp_path: Path, names: list[str]) -> dict[str, object]:
+    from recast.transform.numpy.constants import use_constants_module
+
+    (tmp_path / "consts.f90").write_text(FOLDED_CONSTANTS)
+    resolved = resolve(names, [tmp_path / "consts.f90"])
+    namespace: dict[str, object] = {}
+    exec(use_constants_module(resolved, "cosp_constants"), namespace)
+    return namespace
+
+
+def test_a_two_argument_selected_real_kind_is_the_same_kind_table(tmp_path: Path) -> None:
+    """CARMA's ``f = selected_real_kind(15,307)`` and COSP's ``cosp_kinds``
+    name the range beside the precision; the fold refused the second
+    argument and with it every constant declared at that kind."""
+    from recast.fortran.interface import resolve_kind_map
+
+    namespace = _folded(tmp_path, ["dp", "sp"])
+    assert namespace["DP"] == 8 and namespace["SP"] == 4
+    kinds = resolve_kind_map(
+        [
+            {"name": "f", "init_expr": "selected_real_kind(15,307)"},
+            {"name": "s", "init_expr": "selected_real_kind(p=6, r=37)"},
+            {"name": "seven", "init_expr": "selected_real_kind(7)"},
+        ]
+    )
+    assert kinds == {"f": "float64", "s": "float32", "seven": "float64"}
+
+
+def test_a_logical_parameter_folds_to_a_python_bool(tmp_path: Path) -> None:
+    """``logical, parameter :: oldglide = .false.`` (CISM's glimmer_paramets)
+    refused as an "unsupported initializer node Logical_Literal_Constant"
+    and took every Glissade companion down with it."""
+    namespace = _folded(tmp_path, ["oldglide", "use_it"])
+    assert namespace["OLDGLIDE"] is False
+    assert namespace["USE_IT"] is True
+
+
+def test_acos_of_minus_one_folds_to_pi_at_the_arguments_kind(tmp_path: Path) -> None:
+    """``pi = acos(-1.0_wp)`` (COSP's cosp_constants) is the one
+    transcendental idiom initializers use, and at that argument the result
+    is a known constant: the correctly rounded double of pi, or of pi
+    rounded to single when ``wp`` is single -- both what a compiler
+    stores. Any other argument stays refused."""
+    import math
+
+    import numpy as np
+
+    namespace = _folded(tmp_path, ["pi", "pi_d", "half_pi"])
+    assert namespace["PI_D"] == math.pi
+    assert namespace["PI"] == np.float64(np.float32(math.pi))
+    assert namespace["HALF_PI"] == np.float64(np.float32(math.pi / 2))
+    (tmp_path / "other.f90").write_text(
+        "module other\n  implicit none\n  real(8), parameter :: c = acos(0.3d0)\nend module other\n"
+    )
+    from recast.fortran.expr import UnsupportedExpression
+
+    with pytest.raises(UnsupportedExpression, match="unsupported intrinsic"):
+        resolve(["c"], [tmp_path / "other.f90"])
+
+
+def test_an_array_constructor_folds_to_an_array_of_the_declared_kind(tmp_path: Path) -> None:
+    """COSP's bin tables -- ``(/0., 180., 310., ..., 10000./)`` -- are
+    default-real elements stored into arrays of ``wp``: each element is
+    the single value, widened where ``wp`` is double, and never combined
+    with its neighbours. A nested constructor is flattened; an implied DO
+    of one value per iteration is the loop it is (COSP2's cloudsat_histRef),
+    one of several values is refused."""
+    import numpy as np
+
+    namespace = _folded(tmp_path, ["tau_bounds", "mix_edges", "bins", "nested"])
+    tau = namespace["TAU_BOUNDS"]
+    assert isinstance(tau, np.ndarray) and tau.dtype == np.float32
+    assert tau.tolist() == [0.0, np.float32(0.3), np.float32(1.3), 10000.0]
+    edges = namespace["MIX_EDGES"]
+    assert isinstance(edges, np.ndarray) and edges.dtype == np.float64
+    assert edges.tolist() == [-1.0, 0.01, 2.0]
+    bins = namespace["BINS"]
+    assert isinstance(bins, np.ndarray) and bins.dtype == np.int32 and bins.tolist() == [1, 2, 3]
+    assert namespace["NESTED"].tolist() == [1.0, 2.0, 3.0]
+    (tmp_path / "loop.f90").write_text(
+        "module loop\n  implicit none\n  integer :: i\n"
+        "  integer, parameter :: idx(3) = (/(i, i = 1, 3)/)\n"
+        "  integer, parameter :: two(4) = (/(i, i + 1, i = 1, 2)/)\nend module loop\n"
+    )
+    from recast.fortran.expr import UnsupportedExpression
+
+    (entry,) = resolve(["idx"], [tmp_path / "loop.f90"])
+    assert [e.kind for e in entry["expr"].args] == ["implied"]
+    with pytest.raises(UnsupportedExpression, match="several values per iteration"):
+        resolve(["two"], [tmp_path / "loop.f90"])

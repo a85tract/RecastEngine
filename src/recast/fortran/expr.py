@@ -58,6 +58,36 @@ CONVERSIONS = frozenset({"real", "dble", "float"})
 """Conversions whose result kind is the point: ``real(x)`` is the *default*
 real -- single precision -- unless a kind says otherwise, ``dble`` is double."""
 
+EXACT_POINTS: dict[tuple[str, str], str] = {
+    ("acos", "-1"): "3.141592653589793",
+    ("acos", "0"): "1.5707963267948966",
+    ("acos", "1"): "0.0",
+    ("asin", "1"): "1.5707963267948966",
+    ("asin", "-1"): "-1.5707963267948966",
+    ("asin", "0"): "0.0",
+    ("atan", "1"): "0.7853981633974483",
+    ("atan", "-1"): "-0.7853981633974483",
+    ("atan", "0"): "0.0",
+    ("exp", "0"): "1.0",
+    ("log", "1"): "0.0",
+    ("sin", "0"): "0.0",
+    ("cos", "0"): "1.0",
+    ("tan", "0"): "0.0",
+}
+"""The transcendental folds an initializer may make: ``(intrinsic, argument)``
+-> the correctly rounded double of the result.
+
+``pi = acos(-1.0_wp)`` (COSP's ``cosp_constants``) is the idiom, and it is
+foldable exactly: at these arguments the result is a known constant, and
+the decimal here is its correctly rounded double, so the fold matches what
+a compiler stores at double *and* -- the decimal being nowhere near a
+single-precision tie -- what it stores at single. Any other argument is
+still refused: a compiler folds ``acos(0.3)`` with MPFR and a libm need
+not agree in the last bit, and this fold does not approximate.
+"""
+
+TRANSCENDENTAL = frozenset(name for name, _ in EXACT_POINTS)
+
 
 class UnsupportedExpression(RecastError):
     """An initializer this frontend will not claim to understand.
@@ -72,14 +102,18 @@ class UnsupportedExpression(RecastError):
 class Expr:
     """One node of a constant initializer.
 
-    ``kind`` is ``real``, ``int``, ``str``, ``name``, ``paren``, ``unary``,
-    ``binary`` or ``call`` -- and ``quotient`` and ``power``, which no parse
-    produces: ``with_integer_division`` puts them where a ``/`` is Fortran's
-    integer division and a ``**`` its integer power. ``text`` carries the
-    literal text, the identifier, the operator, or the intrinsic's lower-case
-    name. A ``str`` node's text is the character constant's *value*, the
-    Fortran quoting undone (``'it''s'`` -> ``it's``), so a renderer quotes it
-    for its own language and never re-parses Fortran's.
+    ``kind`` is ``real``, ``int``, ``str``, ``bool``, ``name``, ``paren``,
+    ``unary``, ``binary``, ``call`` or ``array`` -- and ``quotient`` and
+    ``power``, which no parse produces: ``with_integer_division`` puts them
+    where a ``/`` is Fortran's integer division and a ``**`` its integer
+    power. ``text`` carries the
+    literal text, the identifier, the operator, or the intrinsic's
+    lower-case name; a ``bool`` node's text is ``true`` or ``false``, and an
+    ``array`` node's elements are its ``args``, in order, a nested
+    constructor already flattened into them as Fortran does. A ``str``
+    node's text is the character constant's *value*, the Fortran quoting
+    undone (``'it''s'`` -> ``it's``), so a renderer quotes it for its own
+    language and never re-parses Fortran's.
     """
 
     kind: str
@@ -125,15 +159,26 @@ def real_kind_of(spelling: str, kinds: Mapping[str, str] | None) -> str:
     dtype = (kinds or {}).get(key)
     if dtype in ("float32", "float64"):
         return dtype
+    if dtype in ("float80", "float128"):
+        raise UnsupportedExpression(f"real kind {spelling!r} is wider than double precision")
     raise UnsupportedExpression(f"real kind {spelling!r} is not one this fold knows the width of")
 
 
 def literal_kind(text: str, kinds: Mapping[str, str] | None) -> str:
     """The kind of a real literal: its suffix, else ``d`` for double, else
-    the default real -- single precision in every build here."""
+    the default real -- single precision unless the build widened it."""
     if "_" in text:
         return real_kind_of(text.split("_", 1)[1], kinds)
-    return "float64" if "d" in text.lower() else "float32"
+    return "float64" if "d" in text.lower() else default_real(kinds)
+
+
+def default_real(kinds: Mapping[str, str] | None) -> str:
+    """The kind of a bare ``real`` under ``kinds``: the table's ``""`` entry
+    -- what the frontend's ``default_real`` setting records for a tree
+    built with ``-fdefault-real-8`` -- or single precision, the language's
+    own default and every build's until it says otherwise."""
+    dtype = (kinds or {}).get("")
+    return dtype if dtype in ("float32", "float64") else "float32"
 
 
 def promoted(*dtypes: str | None) -> str | None:
@@ -173,6 +218,12 @@ def build(
         # level to an abort message, and a tree that use-imports it is
         # resolvable, not refused.
         return Expr("str", _character_value(str(node)))
+    if isinstance(node, f03.Logical_Literal_Constant):
+        # ``oldglide = .false.`` (CISM's glimmer_paramets): a value like any
+        # other, with no width to get wrong.
+        return Expr("bool", str(node).strip(".").lower(), dtype="bool")
+    if isinstance(node, f03.Array_Constructor):
+        return _array(node, kinds, declared)
     if isinstance(node, f03.Name):
         name = str(node).lower()
         return Expr("name", name, dtype=(declared or {}).get(name))
@@ -196,16 +247,123 @@ def build(
     raise UnsupportedExpression(f"unsupported initializer node {type(node).__name__}: {node}")
 
 
+def _array(
+    node: Any, kinds: Mapping[str, str] | None, declared: Mapping[str, str | None] | None
+) -> Expr:
+    """An array constructor as its elements, in order.
+
+    ``(/0., 180., 310./)`` and ``[1, 2]`` alike; a nested constructor is
+    spliced into its parent, which is what the language says a constructor
+    of constructors means. An implied DO (``(/(i, i = 1, n)/)``) is a loop,
+    not a list, and is refused; so is a constructor with a type-spec, whose
+    elements are converted on the way in.
+    """
+    elements: list[Expr] = []
+    body = node.children[1]
+    if isinstance(body, f03.Ac_Spec):
+        raise UnsupportedExpression(f"unsupported initializer node Ac_Spec: {node}")
+    items = list(body.children) if isinstance(body, f03.Ac_Value_List) else [body]
+    for item in items:
+        if isinstance(item, f03.Ac_Implied_Do):
+            elements.append(_implied(item, kinds, declared))
+            continue
+        element = build(item, kinds, declared)
+        if element.kind == "array":
+            elements.extend(element.args)
+        else:
+            elements.append(element)
+    return Expr("array", "", tuple(elements), dtype=promoted(*(e.dtype for e in elements)))
+
+
+def _implied(
+    node: Any, kinds: Mapping[str, str] | None, declared: Mapping[str, str | None] | None
+) -> Expr:
+    """``(i, i = lo, hi [, step])`` inside a constructor (COSP2's
+    ``cloudsat_histRef = (/CLOUDSAT_DBZE_MIN, (/(i, i=int(...), int(...),
+    int(...))/), CLOUDSAT_DBZE_MAX/)``): an ``implied`` node -- its value, then
+    the integer bounds -- which a renderer spells as the loop it is. One value
+    per iteration only; bounds of a kind other than integer refuse."""
+    values, control = node.children
+    if isinstance(values, f03.Ac_Value_List):
+        if len(values.children) != 1:
+            raise UnsupportedExpression(f"implied DO with several values per iteration: {node}")
+        values = values.children[0]
+    variable = str(control.children[0]).lower()
+    limits = [build(b, kinds, declared) for b in control.children[1] if b is not None]
+    if len(limits) not in (2, 3) or any(b.dtype != "int" for b in limits):
+        raise UnsupportedExpression(f"implied DO bounds not known integers: {node}")
+    body = build(values, kinds, {**(declared or {}), variable: "int"})
+    return Expr("implied", variable, (body, *limits), dtype=body.dtype)
+
+
+def _reshape(
+    node: Any, kinds: Mapping[str, str] | None, declared: Mapping[str, str | None] | None
+) -> Expr:
+    """``reshape(source=(/.../), shape=(/n, m/))`` (COSP2's mod_cosp_config:
+    the PARASOL look-up tables ``rlumA``, ``rlumB``), by position or keyword:
+    a ``reshape`` node over the source constructor and the integer shape,
+    which a renderer spells in array element order. PAD and ORDER refuse."""
+    spec = node.children[1]
+    named: dict[str, Any] = {}
+    for position, item in enumerate(spec.items if spec is not None else ()):
+        if isinstance(item, f03.Actual_Arg_Spec):
+            named[str(item.children[0]).lower()] = item.children[1]
+        elif position < 2:
+            named[("source", "shape")[position]] = item
+        else:
+            raise UnsupportedExpression(f"reshape with PAD or ORDER in an initializer: {node}")
+    if set(named) != {"source", "shape"}:
+        raise UnsupportedExpression(f"reshape with PAD or ORDER in an initializer: {node}")
+    source = build(named["source"], kinds, declared)
+    shape = build(named["shape"], kinds, declared)
+    if source.kind != "array" or shape.kind != "array" or any(s.dtype != "int" for s in shape.args):
+        raise UnsupportedExpression(f"reshape of other than constructors in an initializer: {node}")
+    return Expr("reshape", "", (source, shape), dtype=source.dtype)
+
+
+def selected_real_kind(precision: int, range_: int | None) -> str:
+    """The kind gfortran's ``selected_real_kind(p [, r])`` names: the
+    smallest of its real kinds with at least ``p`` decimal digits and,
+    when asked, a decimal exponent range of at least ``r``. Single holds
+    6 digits and 37; double 15 and 307. Beyond double is refused rather
+    than spelled as the extended kinds no target here carries."""
+    if precision <= 6 and (range_ is None or range_ <= 37):
+        return "4"
+    if precision <= 15 and (range_ is None or range_ <= 307):
+        return "8"
+    raise UnsupportedExpression(
+        f"selected_real_kind({precision}, {range_}) is wider than double precision"
+    )
+
+
 def _kind_value(fname: str, spec: Any, kinds: Mapping[str, str] | None) -> Expr:
     """A kind inquiry as the integer it is: ``selected_real_kind(12)`` (or
-    ``p=12``) is gfortran's 8 for ``p >= 10`` and 4 otherwise,
-    ``selected_int_kind(n)`` the smallest of 2/4/8 holding ``10**n``, and
-    ``kind(literal)`` the literal's. The value is referenceable at runtime
-    (``if (kind(x) /= r8)``) and is what the in-tree classifier has always
-    folded it to; a kinds module resolved as a constants module reaches
-    here, and refusing it refused every constant downstream.
+    ``p=12``, or ``(15, 307)`` with the range) is the kind gfortran picks
+    (``selected_real_kind``), ``selected_int_kind(n)`` the smallest of
+    2/4/8 holding ``10**n``, and ``kind(literal)`` the literal's. The value
+    is referenceable at runtime (``if (kind(x) /= r8)``) and is what the
+    in-tree classifier has always folded it to; a kinds module resolved as
+    a constants module reaches here, and refusing it refused every constant
+    downstream.
     """
     items = list(spec.items) if spec is not None else []
+    if fname == "selected_real_kind":
+        arguments: dict[str, str] = {}
+        for position, item in enumerate(items):
+            given = ("p", "r", "radix")[position] if position < 3 else "?"
+            value = str(item).strip()
+            if isinstance(item, f03.Actual_Arg_Spec):
+                given = str(item.children[0]).lower()
+                value = str(item.children[1]).strip()
+            if given not in ("p", "r") or not re.fullmatch(r"\d+", value):
+                raise UnsupportedExpression(f"selected_real_kind({spec}) is not a precision")
+            arguments[given] = value
+        if "p" not in arguments:
+            raise UnsupportedExpression(f"selected_real_kind({spec}) is not a precision")
+        chosen = selected_real_kind(
+            int(arguments["p"]), int(arguments["r"]) if "r" in arguments else None
+        )
+        return Expr("int", chosen, dtype="int")
     if len(items) != 1:
         raise UnsupportedExpression(f"{fname} with {len(items)} arguments in an initializer")
     item = items[0]
@@ -214,10 +372,6 @@ def _kind_value(fname: str, spec: Any, kinds: Mapping[str, str] | None) -> Expr:
     if isinstance(item, f03.Actual_Arg_Spec):
         keyword = str(item.children[0]).lower()
         text = str(item.children[1]).strip()
-    if fname == "selected_real_kind":
-        if keyword not in (None, "p") or not re.fullmatch(r"\d+", text):
-            raise UnsupportedExpression(f"selected_real_kind({spec}) is not a precision")
-        return Expr("int", "8" if int(text) >= 10 else "4", dtype="int")
     if fname == "selected_int_kind":
         if keyword not in (None, "r") or not re.fullmatch(r"\d+", text):
             raise UnsupportedExpression(f"selected_int_kind({spec}) is not a range")
@@ -250,6 +404,10 @@ def _call(
     fname = str(node.children[0]).lower()
     if fname in ("selected_real_kind", "selected_int_kind", "kind"):
         return _kind_value(fname, node.children[1], kinds)
+    if fname in TRANSCENDENTAL:
+        return _exact_point(fname, node, kinds, declared)
+    if fname == "reshape":
+        return _reshape(node, kinds, declared)
     if fname not in INTRINSICS:
         raise UnsupportedExpression(f"unsupported intrinsic in initializer: {node}")
     spec = node.children[1]
@@ -292,7 +450,7 @@ def _call(
         if kind_arg is not None:
             dtype: str | None = real_kind_of(kind_arg, kinds)
         else:
-            dtype = "float64" if fname == "dble" else "float32"
+            dtype = "float64" if fname == "dble" else default_real(kinds)
         return Expr("call", fname, tuple(args), dtype=dtype)
     if fname in KIND_INQUIRIES:
         # The argument contributes its kind and nothing else. Unknown, the
@@ -306,6 +464,39 @@ def _call(
             )
         return Expr("call", fname, (Expr("dtype", asked, dtype=asked),), dtype=asked)
     return Expr("call", fname, tuple(args), dtype=promoted(*(a.dtype for a in args)))
+
+
+def _exact_point(
+    fname: str,
+    node: Any,
+    kinds: Mapping[str, str] | None,
+    declared: Mapping[str, str | None] | None,
+) -> Expr:
+    """``acos(-1.0_wp)`` as the real literal it folds to, at the argument's
+    kind; any argument outside ``EXACT_POINTS`` refuses."""
+    spec = node.children[1]
+    items = list(spec.items) if spec is not None else []
+    if len(items) != 1 or isinstance(items[0], f03.Actual_Arg_Spec):
+        raise UnsupportedExpression(f"unsupported intrinsic in initializer: {node}")
+    argument = build(items[0], kinds, declared)
+    bare = argument
+    sign = ""
+    while bare.kind in ("paren", "unary"):
+        if bare.kind == "unary" and bare.text == "-":
+            sign = "" if sign else "-"
+        bare = bare.args[0]
+    if bare.kind not in ("real", "int"):
+        raise UnsupportedExpression(f"unsupported intrinsic in initializer: {node}")
+    value = float(bare.text)
+    if not value.is_integer():
+        raise UnsupportedExpression(f"unsupported intrinsic in initializer: {node}")
+    key = (fname, f"{sign}{int(value)}" if value else "0")
+    folded = EXACT_POINTS.get(key)
+    if folded is None:
+        raise UnsupportedExpression(f"unsupported intrinsic in initializer: {node}")
+    # An integer argument is converted to the default real first.
+    dtype = argument.dtype if bare.kind == "real" else default_real(kinds)
+    return Expr("real", folded, dtype=dtype)
 
 
 def substitute(expr: Expr, name: str, replacement: Expr) -> Expr:
@@ -339,6 +530,10 @@ def render(
     dtype: Callable[[str], str] | None = None,
     quotient: Callable[[str, str], str] | None = None,
     power: Callable[[str, str], str] | None = None,
+    boolean: Callable[[str], str] = lambda text: "True" if text == "true" else "False",
+    array: Callable[[list[str]], str] = lambda items: f"[{', '.join(items)}]",
+    implied: Callable[[str, list[str]], str] | None = None,
+    reshape: Callable[[str, str], str] | None = None,
 ) -> str:
     """Fold an ``Expr`` to text, given how to spell its four kinds of atom
     and, optionally, an intrinsic call over already-rendered arguments.
@@ -347,8 +542,10 @@ def render(
     a quoting that never re-parses the Fortran one. ``call`` receives the
     intrinsic's name, its rendered arguments and the call's own kind
     (``float32`` for ``real(x)``, the argument's for ``epsilon(x)``);
-    ``real32`` spells a single-precision literal where the target can,
-    ``dtype`` spells the kind an inquiry asks about, and ``quotient`` and
+    ``real32`` spells a single-precision literal where the target can, and
+    ``dtype`` spells the kind an inquiry asks about. ``boolean`` spells a
+    logical value and ``array`` a constructor over its rendered elements;
+    both default to Python's spelling, as ``string`` does. ``quotient`` and
     ``power`` spell Fortran's integer division and integer power over their
     two rendered operands -- the nodes ``with_integer_division`` marks,
     which a language whose ``/`` does not truncate, and whose ``**`` of a
@@ -374,6 +571,8 @@ def render(
         return name(expr.text)
     if expr.kind == "str":
         return string(expr.text)
+    if expr.kind == "bool":
+        return boolean(expr.text)
     if expr.kind == "dtype":
         # The argument of a kind inquiry: the kind itself, no value.
         if dtype is None:
@@ -391,9 +590,25 @@ def render(
             dtype=dtype,
             quotient=quotient,
             power=power,
+            boolean=boolean,
+            array=array,
+            implied=implied,
+            reshape=reshape,
         )
         for a in expr.args
     ]
+    if expr.kind == "reshape":
+        if reshape is None:
+            raise UnsupportedExpression("no rendering for RESHAPE in this target")
+        return reshape(sub[0], sub[1])
+    if expr.kind == "array":
+        return array(sub)
+    if expr.kind == "implied":
+        # the loop's value, then its bounds: a target without the spelling
+        # refuses the tree, as one without ``call`` refuses an intrinsic
+        if implied is None:
+            raise UnsupportedExpression("no rendering for an implied DO in this target")
+        return implied(name(expr.text), sub)
     if expr.kind == "call":
         if call is None:
             raise UnsupportedExpression(f"no rendering for intrinsic {expr.text!r} in this target")
@@ -422,7 +637,7 @@ REAL_LEAVES = frozenset({"real", "name", "call"})
 
 
 def _leaves(expr: Expr) -> list[Expr]:
-    if expr.kind in ("real", "int", "name", "str", "dtype"):
+    if expr.kind in ("real", "int", "name", "str", "dtype", "bool"):
         return [expr]
     if expr.kind == "call" and (expr.text in CONVERSIONS or expr.text in KIND_INQUIRIES):
         return [expr]  # the conversion is the leaf: its kind is the point
@@ -438,8 +653,9 @@ def fold_check(expr: Expr, declared: str | None) -> str:
 
     Returns how to store it -- ``"as-is"``, ``"single"`` (a lone
     single-precision value, to be rounded to single before it is widened),
-    ``"int"`` -- or raises ``UnsupportedExpression`` naming why the fold
-    would be a different number:
+    ``"int"``, ``"array"`` (each element checked on its own, to be stored
+    element-wise at the declared kind) -- or raises ``UnsupportedExpression``
+    naming why the fold would be a different number:
 
     * a leaf whose kind is unknown (a name the resolver did not see declared,
       a kind spelling nothing defines);
@@ -453,7 +669,18 @@ def fold_check(expr: Expr, declared: str | None) -> str:
     value widened, which is what the rule for unsuffixed literals has spelled
     all along -- and so is a lone single value stored into a single.
     """
+    if expr.kind == "reshape":
+        return fold_check(expr.args[0], declared)  # the source's elements, rearranged
+    if expr.kind == "array":
+        # Elements never meet each other: each is stored on its own at the
+        # declared kind, so each is checked as the lone value it is.
+        for element in expr.args:
+            # an implied DO's elements are its value at integer indices
+            fold_check(element.args[0] if element.kind == "implied" else element, declared)
+        return "array"
     leaves = _leaves(expr)
+    if declared == "bool" or (leaves and all(leaf.kind == "bool" for leaf in leaves)):
+        return "as-is"  # a logical has no width to round to
     for leaf in leaves:
         if leaf.kind in ("str", "dtype"):
             continue
@@ -482,10 +709,8 @@ def fold_check(expr: Expr, declared: str | None) -> str:
         if expr.dtype == "float32":
             if lone:
                 return "single"
-            raise UnsupportedExpression(
-                "single-precision arithmetic in a double constant: the compiler folds it "
-                "in single, this fold has no single-precision arithmetic"
-            )
+            # all of it single: folded in single, then stored widened
+            return fold_check(expr, "float32")
         if reals32 > 1 or (reals32 == 1 and ints):
             raise UnsupportedExpression(
                 "a single-precision operand meets another single or an integer before a "
@@ -495,13 +720,34 @@ def fold_check(expr: Expr, declared: str | None) -> str:
     if declared == "float32":
         if lone:
             return "single"
-        raise UnsupportedExpression(
-            "arithmetic in a single-precision constant: the compiler folds it in single, "
-            "this fold has no single-precision arithmetic"
-        )
+        for leaf in leaves:
+            if leaf.kind in ("real", "name", "call") and leaf.dtype not in ("float32", "int"):
+                what = leaf.text if leaf.kind != "call" else f"{leaf.text}(...)"
+                raise UnsupportedExpression(
+                    f"{what!r} of kind {leaf.dtype} in a single-precision constant"
+                )
+        _single_fold_calls(expr)
+        return "fold32"
     raise UnsupportedExpression(
         f"declared kind {declared!r} is not one this fold knows the width of"
     )
+
+
+SINGLE_FOLD_CALLS = frozenset(
+    {"abs", "acos", "asin", "atan", "cos", "exp", "log", "log10", "sin", "sqrt", "tan"}
+    | {"real", "float"}
+)
+"""The intrinsics a single-precision fold (``fold32``) spells; see
+``recast.fortran.constants.SINGLE_FOLD_CALLS``."""
+
+
+def _single_fold_calls(expr: Expr) -> None:
+    if expr.kind == "call" and expr.text not in SINGLE_FOLD_CALLS:
+        raise UnsupportedExpression(
+            f"intrinsic {expr.text} in a single-precision constant has no rule"
+        )
+    for argument in expr.args:
+        _single_fold_calls(argument)
 
 
 def typed(expr: Expr, env: dict[str, str | None] | None = None) -> str | None:
@@ -628,6 +874,10 @@ def names_used(expr: Expr) -> list[str]:
     """Every identifier the expression depends on, in traversal order."""
     if expr.kind == "name":
         return [expr.text]
+    if expr.kind == "implied":
+        # the DO variable is bound by the loop, not a constant it depends on
+        inner = [n for n in names_used(expr.args[0]) if n != expr.text]
+        return inner + [n for a in expr.args[1:] for n in names_used(a)]
     out: list[str] = []
     for a in expr.args:
         out.extend(names_used(a))

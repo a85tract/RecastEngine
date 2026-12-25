@@ -319,7 +319,14 @@ def main(argv: list[str]) -> int:
             }
             print(f"   error: {error}")
     baseline["cases"] = dict(sorted(baseline["cases"].items()))
-    BASELINE.write_text(json.dumps(baseline, indent=1, sort_keys=True) + "\n")
+    # A negative upper bound in a gfortran abort is an extent nothing set: what
+    # the stack held, another number on every run.
+    text = re.sub(
+        r"(above upper bound of) -\d+",
+        r"\1 <unset>",
+        json.dumps(baseline, indent=1, sort_keys=True),
+    )
+    BASELINE.write_text(text + "\n")
     report(baseline)
     return 0
 

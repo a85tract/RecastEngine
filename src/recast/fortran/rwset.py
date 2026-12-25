@@ -53,6 +53,24 @@ conversion -- except ``cmplx``, whose second is the imaginary part -- and
 """
 
 
+INTRINSIC_OUT_ARGUMENTS: dict[str, dict[str, Any]] = {
+    "system_clock": {
+        "arg_names": ["count", "count_rate", "count_max"],
+        "out_positions": [0, 1, 2],
+        "read_positions": [],
+    },
+    "cpu_time": {
+        "arg_names": ["time"],
+        "out_positions": [0],
+        "read_positions": [],
+    },
+}
+"""Intrinsic subroutines the translation spells, by the standard's intents:
+``SYSTEM_CLOCK(COUNT, COUNT_RATE, COUNT_MAX)`` writes all three and reads
+none, ``CPU_TIME(TIME)`` writes its one. Taken only where the tree declares
+no procedure of the name."""
+
+
 def _without_kind_argument(fname: str, items: list[Any]) -> list[Any]:
     """The actuals of a conversion that are values, the KIND name dropped."""
     kept = []
@@ -115,6 +133,13 @@ class Scope:
     """
 
     externals: dict[str, dict[str, Any]] = field(default_factory=dict)
+    allocated_dims: dict[str, Any] = field(default_factory=dict)
+    """Module allocatable -> the bounds its ALLOCATE gave it module-wide
+    (``interface``'s ``module_allocate_bounds``, this module's record over
+    its companions', the way the translation merges them). A subscript of
+    such an array is shifted by that bound on the target side and reads
+    its names; the declaration's ``(:)`` says nothing. A conflicting name
+    is left out: the translation refuses that block, so it is not compared."""
     alias_dims: dict[str, Any] = field(default_factory=dict)
     """An ``associate`` alias -> the dims of the component it selects, so a
     subscript of the alias reads the component's lower-bound names the way
@@ -211,14 +236,34 @@ def scope_for(
         if argument.get("procedure") and argument.get("interface") in interfaces
     }
 
+    allocated: dict[str, Any] = {}
+    for companion in companions:
+        for name, bounds in (companion.get("module_allocate_bounds") or {}).items():
+            allocated[name] = (
+                "conflicting" if name in allocated and allocated[name] != bounds else bounds
+            )
+    allocated.update(record.get("module_allocate_bounds") or {})
+    shadowed = {a["name"] for a in sub["args"]} | {loc["name"] for loc in sub.get("locals") or ()}
+    allocated = {
+        name: bounds
+        for name, bounds in allocated.items()
+        if name not in shadowed and isinstance(bounds, list)
+    }
+
     return Scope(
         subprograms=subs,
         dummy_procedures=dummy_procedures,
+        allocated_dims=allocated,
         generics=dict(record["generics"]),
         ranks=ranks,
         chars=frozenset(chars),
         file_units=frozenset(sub.get("file_units") or ()),
-        semantics=for_subprogram(record, sub_name, companions=companions),
+        semantics=for_subprogram(
+            record,
+            sub_name,
+            companions=companions,
+            imported_dtypes=record.get("use_imported_dtypes") or {},
+        ),
         externals=dict(externals or {}),
     )
 
@@ -371,6 +416,17 @@ def associated_by(node: Any, name: str) -> Any | None:
             return parent
         parent = getattr(parent, "parent", None)
     return None
+
+
+def names_used(construct: Any) -> set[str]:
+    """The names an ASSOCIATE construct uses, its own bindings aside: not the
+    alias an association introduces, nor a component's name after ``%``. The
+    translation binds only these, and this side counts only their bindings."""
+    named = {id(found.children[0]) for found in walk(construct, f03.Association)}
+    for ref in walk(construct, f03.Data_Ref):
+        for part in ref.children[1:]:
+            named.add(id(part.children[0] if isinstance(part, f03.Part_Ref) else part))
+    return {str(found).lower() for found in walk(construct, f03.Name) if id(found) not in named}
 
 
 def written_through(construct: Any, semantics: Semantics | None) -> dict[str, Any]:
@@ -664,7 +720,7 @@ def lower_bound_reads(name: str, scope: Scope, subscripts: list[Any] | None = No
     semantics = scope.semantics
     if semantics is None:
         return set()
-    dims = scope.alias_dims.get(name)
+    dims = scope.alias_dims.get(name) or scope.allocated_dims.get(name)
     if not dims:
         declared = (semantics.declaration(name) or {}).get("dims") or ()
         dims = [{**d, "lb": "1"} if captured(d.get("lb"), semantics) else d for d in declared]
@@ -772,6 +828,29 @@ def expr_reads(node: Any, scope: Scope) -> set[str]:
                 reads.add(name)  # an arg-less function reference parses as a bare Name
         return reads
 
+    bound_reference = _bound_reference(node, scope)
+    if bound_reference is not None:
+        # ``obj%f(items)`` as a value: what the binding's procedure reads
+        # -- the actuals, and the object when it is the passed-object
+        # dummy (not under ``nopass``); a function reference the binding
+        # cannot resolve reads everything spelled, the conservative reading.
+        obj, method, bound_items = bound_reference
+        for item in bound_items:
+            reads |= expr_reads(item, scope)
+        resolved = _resolve_bound(obj, method, bound_items, scope)
+        if resolved is None:
+            reads |= expr_reads(obj, scope)
+        else:
+            callee, actuals = resolved
+            if callee is not None:
+                for formal, actual in zip(callee["args"], actuals, strict=False):
+                    if actual is obj and (
+                        formal["intent"] in ("IN", "INOUT", "UNKNOWN") or formal.get("buffer")
+                    ):
+                        reads |= expr_reads(obj, scope)
+                reads |= host_reads(str(callee["name"]).lower(), scope)
+        return reads
+
     if isinstance(
         node,
         (
@@ -787,6 +866,21 @@ def expr_reads(node: Any, scope: Scope) -> set[str]:
             items = _subscript_items(node.children[1])
             if fname in KIND_ARG_FNS:
                 items = _without_kind_argument(fname, items)
+            elif (
+                fname in INTRINSICS
+                and fname not in scope.subprograms
+                and not scope.ranks.get(fname, 0)
+            ):
+                # ``size(v, kind=hik)``: on any intrinsic a KIND= keyword
+                # names a kind, which the translation does not spell
+                items = [
+                    item
+                    for item in items
+                    if not (
+                        isinstance(item, f03.Actual_Arg_Spec)
+                        and str(item.children[0]).lower() == "kind"
+                    )
+                ]
             for item in items:
                 reads |= expr_reads(item, scope)
             if fname in ("lbound", "ubound") and items and isinstance(items[0], f03.Name):
@@ -795,11 +889,17 @@ def expr_reads(node: Any, scope: Scope) -> set[str]:
                 # and the source reads through the declaration.
                 reads |= lower_bound_reads(str(items[0]).lower(), scope)
         reads |= host_reads(fname, scope)
-        if scope.ranks.get(fname, 0) > 0 or fname in scope.alias_dims:
+        if (
+            scope.ranks.get(fname, 0) > 0
+            or fname in scope.alias_dims
+            or fname in scope.allocated_dims
+        ):
             # A declared array shadows an intrinsic name -- the same rule the
             # bare-Name branch applies. zm_conv declares `gamma(pcols,pver)`,
             # and reading `gamma(i,k)` is dataflow, not a call to GAMMA. An
-            # associate alias of an array component is an array here too.
+            # associate alias of an array component is an array here too,
+            # and so is a companion's allocatable (``y_cc`` of MFC's
+            # m_global_parameters), which the rank table does not list.
             reads.add(fname)
             reads |= lower_bound_reads(fname, scope, items)
             return reads
@@ -824,6 +924,13 @@ def expr_reads(node: Any, scope: Scope) -> set[str]:
         for bound in node.children[1]:
             reads |= expr_reads(bound, scope)
         return reads
+
+    if isinstance(node, f03.Proc_Component_Ref):
+        # ``obj%comp`` as the actual of a reference parsed as a structure
+        # constructor: fparser's ``Proc_Component_Ref(obj, '%', comp)``. The
+        # same read a ``Data_Ref`` is -- the root, not the component name,
+        # which the child walk below counted as a read of its own.
+        return expr_reads(node.children[0], scope)
 
     if isinstance(node, f03.Data_Ref):
         # The root object is the read; component names are attributes of it,
@@ -898,6 +1005,87 @@ def _bind_actuals(callee: dict[str, Any], items: list[Any]) -> list[Any]:
     return bound
 
 
+def _bound_reference(node: Any, scope: Scope) -> tuple[Any, str, list[Any]] | None:
+    """``obj%method(items)`` spelled as a value -- a ``Function_Reference``
+    over a ``Procedure_Designator`` (an empty or literal argument list) or
+    a ``Data_Ref`` whose last part names a binding of the prefix's type
+    rather than a component -- as ``(obj, method, items)``; ``None`` for
+    anything else, a component access included."""
+    if scope.semantics is None:
+        return None
+    if isinstance(node, f03.Function_Reference) and isinstance(
+        node.children[0], f03.Procedure_Designator
+    ):
+        designator = node.children[0]
+        items = list(node.children[1].children) if node.children[1] is not None else []
+        return designator.children[0], str(designator.children[2]).lower(), items
+    if isinstance(node, f03.Data_Ref) and len(node.children) > 1:
+        last = node.children[-1]
+        if isinstance(last, f03.Part_Ref):
+            name = str(last.children[0]).lower()
+            items = _subscript_items(last.children[1])
+        elif isinstance(last, f03.Name):
+            name, items = str(last).lower(), []
+        else:
+            return None
+        semantics = scope.semantics
+        prefix = list(node.children[:-1])
+        prefix_type = semantics.chain_type(prefix)
+        if (
+            prefix_type is None
+            or semantics.component_of(prefix_type, name) is not None
+            or semantics.binding_of(prefix_type, name) is None
+        ):
+            return None
+        if len(prefix) == 1:
+            return prefix[0], name, items
+        # The prefix as a node of its own, re-parsed from its spelling: an
+        # fparser node is built from text, not from children.
+        try:
+            obj = f03.Data_Ref(" % ".join(str(part) for part in prefix))
+        except Exception:
+            return None
+        return obj, name, items
+    return None
+
+
+def _resolve_bound(
+    obj: Any, method: str, items: list[Any], scope: Scope
+) -> tuple[dict[str, Any] | None, list[Any]] | None:
+    """``obj%method(items)`` -> the procedure the object's declared type
+    binds and the actuals lined up with its formals, the object at the
+    passed-object dummy (``Semantics.bound_call``) -- the same resolution
+    the translation emits. A record of ``None`` is a procedure of a stubbed
+    module (the translation raises on the line, reading nothing); ``None``
+    altogether is a call nothing resolves, which the translation defers."""
+    if scope.semantics is None:
+        return None
+    try:
+        bound = scope.semantics.bound_call(obj, method, items)
+    except Unanalyzable:
+        return None
+    external = scope.externals.get(bound.name)
+    if external is not None and external.get("stub"):
+        return None, []
+    if bound.record is None:
+        return None
+    formals = [a["name"] for a in bound.record["args"]]
+    actuals: list[Any] = [None] * len(formals)
+    open_slots = [at for at in range(len(formals)) if at != bound.pass_index]
+    if bound.pass_index is not None:
+        actuals[bound.pass_index] = obj
+    position = 0
+    for item in items:
+        if isinstance(item, (f03.Actual_Arg_Spec, f03.Component_Spec)):
+            keyword = str(item.children[0]).lower()
+            if keyword in formals:
+                actuals[formals.index(keyword)] = item.children[1]
+        elif position < len(open_slots):
+            actuals[open_slots[position]] = item
+            position += 1
+    return bound.record, actuals
+
+
 IO_OUTPUT_SPECS = frozenset({"IOSTAT", "IOMSG", "SIZE", "NEWUNIT"})
 """I/O specifiers that write a variable instead of reading one.
 
@@ -917,6 +1105,20 @@ IO_SPEC_CLASSES = (
 )
 
 
+def _read_implied_element(item: Any) -> Any:
+    """The array element of a READ's ``(a(e(i)), i = lo, hi, st)`` item --
+    one object, no implied DO inside it -- or ``None`` for any other item."""
+    if not isinstance(item, f03.Io_Implied_Do):
+        return None
+    objects = item.children[0]
+    listed = list(objects.children if hasattr(objects, "children") else [objects])
+    if len(listed) != 1 or not isinstance(listed[0], f03.Part_Ref):
+        return None
+    if walk(listed[0], f03.Io_Implied_Do):
+        return None
+    return listed[0]
+
+
 def _io_specifiers(stmt: Any) -> list[tuple[str | None, Any]]:
     """``[(KEYWORD or None, value), ...]`` of an I/O statement's specifiers."""
     found = []
@@ -924,6 +1126,21 @@ def _io_specifiers(stmt: Any) -> list[tuple[str | None, Any]]:
         keyword, value = spec.children
         found.append((str(keyword).upper() if keyword is not None else None, value))
     return found
+
+
+def _is_character(name: str, scope: Scope) -> bool:
+    """Whether ``name`` is a character variable, and so an internal unit.
+
+    The scope's own declarations first; a name they do not declare is
+    looked up the way the translation looks it up, use-associated state
+    included (Duo's ``my_fmt``, which ``accuracy`` declares): the two sides
+    have to call the same WRITE internal or its block disagrees."""
+    if name in scope.chars:
+        return True
+    if name in scope.ranks or scope.semantics is None:
+        return False
+    declared = scope.semantics.declaration(name)
+    return declared is not None and declared.get("dtype") == "str"
 
 
 def _unit_position(specifiers: list[tuple[str | None, Any]]) -> int:
@@ -950,7 +1167,7 @@ def target_rwset(target: Any, scope: Scope) -> tuple[set[str], set[str]]:
     if isinstance(target, f03.Name):
         writes.add(str(target).lower())
     elif isinstance(target, f03.Data_Ref):
-        writes.add(str(target.children[0]).lower())
+        writes.add(_data_ref_root(target, reads, scope))
         for comp in target.children[1:]:
             if isinstance(comp, f03.Part_Ref) and comp.children[1] is not None:
                 reads.update(expr_reads(comp.children[1], scope))
@@ -962,6 +1179,25 @@ def target_rwset(target: Any, scope: Scope) -> tuple[set[str], set[str]]:
         for child in target.children[1:]:
             reads.update(expr_reads(child, scope))
     return reads, writes
+
+
+def _data_ref_root(data_ref: Any, reads: set[str], scope: Scope) -> str:
+    """The variable a ``root%...`` write lands in, with the root's own
+    subscripts counted as reads.
+
+    ``wadats(imod)%as = ...`` -- a component of an *element* of an array of
+    derived type (WW3's ``w3adatmd``) -- writes ``wadats`` and reads
+    ``imod``; the root read as text was the write of a variable called
+    ``wadats(imod)``, which nothing on the target side spells.
+    """
+    root = data_ref.children[0]
+    if isinstance(root, f03.Part_Ref):
+        name = str(root.children[0]).lower()
+        if root.children[1] is not None:
+            reads.update(expr_reads(root.children[1], scope))
+        reads.update(lower_bound_reads(name, scope, _subscript_items(root.children[1])))
+        return name
+    return str(root).lower()
 
 
 def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
@@ -986,7 +1222,7 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
             # ``pdf_params%chi_1`` as an OUT actual (CLUBB's pdf_closure):
             # the object is written; a component's *subscripts* are read,
             # the component's name is not a variable of this scope.
-            writes.add(str(actual.children[0]).lower())
+            writes.add(_data_ref_root(actual, reads, scope))
             for comp in actual.children[1:]:
                 if isinstance(comp, f03.Part_Ref) and comp.children[1] is not None:
                     reads.update(expr_reads(comp.children[1], scope))
@@ -1024,10 +1260,28 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
     def call(stmt: Any) -> None:
         name = str(stmt.children[0]).lower()
         items = list(stmt.children[1].children) if stmt.children[1] is not None else []
-        if name in scope.generics:
+        bound: tuple[dict[str, Any] | None, list[Any]] | None = None
+        if isinstance(stmt.children[0], f03.Procedure_Designator):
+            # ``call obj%method(...)``: the binding's procedure, with the
+            # object at its passed-object dummy -- the same resolution the
+            # translation emits, so the object is read, and written when
+            # that dummy is OUT/INOUT (``Semantics.bound_call``). A call
+            # nothing resolves keeps the unresolved-external reading below,
+            # which is also what the translation defers.
+            designator = stmt.children[0]
+            resolved = _resolve_bound(
+                designator.children[0], str(designator.children[2]).lower(), items, scope
+            )
+            if resolved is not None:
+                if resolved[0] is None:
+                    return  # a stubbed procedure: the translation raises, reading nothing
+                # From here the call is an ordinary one to a known callee,
+                # the actuals already at their formals.
+                bound = resolved
+        if bound is None and name in scope.generics:
             name = _resolve_generic(name, items, scope) or name
 
-        callee = scope.subprograms.get(name)
+        callee = bound[0] if bound is not None else scope.subprograms.get(name)
         if callee is None and name in scope.dummy_procedures:
             # Calling through a dummy procedure reads it: which code runs is
             # decided by the value the caller passed, and the translation
@@ -1035,7 +1289,10 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
             # callee position.
             callee = scope.dummy_procedures[name]
             reads.add(name)
-        actuals = _bind_actuals(callee, items) if callee is not None else items
+        if bound is not None:
+            actuals = bound[1]
+        else:
+            actuals = _bind_actuals(callee, items) if callee is not None else items
         # A call through a dummy reads the dummy: the callable is data this
         # subprogram was passed, and the translation spells it as a name.
         dummies = (
@@ -1060,7 +1317,7 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
                 reads.add(str(actual).lower())
 
         if callee is None:
-            external = scope.externals.get(name)
+            external = scope.externals.get(name) or INTRINSIC_OUT_ARGUMENTS.get(name)
             if external and external.get("stub"):
                 return  # a stubbed call: the translation drops it, actuals and all
             if external and external.get("specifics"):
@@ -1153,24 +1410,48 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
         ``alpha = linmin(line, ..., ldat%a, ...)`` changes ``line`` and
         ``ldat`` as surely as a CALL would; the translation hands them back
         beside the result and unpacks them (``function_outputs``), so both
-        sides count the write. The reference has to be the whole right-hand
-        side -- inside a larger expression the translation refuses it, and
-        a refused block is not compared.
+        sides count the write. Inside a larger expression the reference
+        writes them just the same: ``n = int(1 + start*rann(kk))`` changes
+        ``kk``, and the translation evaluates the reference first to carry
+        it back (``Statements._function_output_operand``); where it refuses
+        instead, the block is not compared.
         """
-        if not isinstance(value, (f03.Part_Ref, f03.Function_Reference)):
+        bound_reference = _bound_reference(value, scope)
+        if bound_reference is not None:
+            # ``x = obj%f(...)``: the binding's OUT/INOUT dummies, the
+            # object among them when it is passed as one.
+            resolved = _resolve_bound(*bound_reference, scope)
+            if resolved is None:
+                return
+            bound_callee, bound_actuals = resolved
+            if bound_callee is None:
+                return
+            for formal, actual in zip(bound_callee["args"], bound_actuals, strict=False):
+                if actual is not None and formal["intent"] in ("OUT", "INOUT"):
+                    _write_actual(actual)
+                    returned = returned_length(formal, actual, scope.semantics)
+                    reads.update(length_reads(returned, actual))
             return
-        name = str(value.children[0]).lower()
-        if scope.ranks.get(name, 0) > 0:
-            return
-        callee = scope.subprograms.get(name)
-        if callee is None or callee.get("kind") != "function":
-            return
-        items = list(value.children[1].children) if value.children[1] is not None else []
-        for formal, actual in zip(callee["args"], _bind_actuals(callee, items), strict=False):
-            if actual is not None and formal["intent"] in ("OUT", "INOUT"):
-                _write_actual(actual)
-                returned = returned_length(formal, actual, scope.semantics)
-                reads.update(length_reads(returned, actual))
+        references = (f03.Part_Ref, f03.Function_Reference)
+        seen: set[int] = set()
+        for reference in [value, *walk(value, references)]:
+            if not isinstance(reference, references) or id(reference) in seen:
+                continue
+            seen.add(id(reference))
+            name = str(reference.children[0]).lower()
+            if scope.ranks.get(name, 0) > 0:
+                continue
+            callee = scope.subprograms.get(name)
+            if callee is None or callee.get("kind") != "function":
+                continue
+            items = (
+                list(reference.children[1].children) if reference.children[1] is not None else []
+            )
+            for formal, actual in zip(callee["args"], _bind_actuals(callee, items), strict=False):
+                if actual is not None and formal["intent"] in ("OUT", "INOUT"):
+                    _write_actual(actual)
+                    returned = returned_length(formal, actual, scope.semantics)
+                    reads.update(length_reads(returned, actual))
 
     def visit(stmt: Any) -> None:
         if isinstance(stmt, f08.Block_Construct):
@@ -1213,12 +1494,14 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
 
         elif isinstance(stmt, f03.If_Stmt):
             reads.update(expr_reads(stmt.children[0], scope))
+            function_writes(stmt.children[0])
             visit(stmt.children[1])
 
         elif isinstance(stmt, f03.If_Construct):
             for child in stmt.children:
                 if isinstance(child, (f03.If_Then_Stmt, f03.Else_If_Stmt)):
                     reads.update(expr_reads(child.children[0], scope))
+                    function_writes(child.children[0])
                 elif not isinstance(child, (f03.Else_Stmt, f03.End_If_Stmt)):
                     visit(child)
 
@@ -1250,21 +1533,24 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
         elif isinstance(stmt, f03.Allocate_Stmt):
             for allocation in walk(stmt, f03.Allocation):
                 target = allocation.children[0]
-                writes.add(
-                    str(target).lower()
-                    if isinstance(target, f03.Name)
-                    else str(target.children[0]).lower()
-                )
+                if isinstance(target, f03.Name):
+                    writes.add(str(target).lower())
+                elif isinstance(target, f03.Data_Ref):
+                    writes.add(_data_ref_root(target, reads, scope))
+                else:
+                    writes.add(str(target.children[0]).lower())
                 for shape in walk(allocation, f03.Allocate_Shape_Spec):
                     reads.update(expr_reads(shape, scope))
 
         elif isinstance(stmt, f03.Deallocate_Stmt):
-            # A plain allocatable becomes ``x = None``, which is a write. A
-            # derived-type *component* dealloc becomes ``pass`` -- the object
-            # is collected -- so it carries no dataflow either way.
+            # A plain allocatable becomes ``x = None``, which is a write; so
+            # does a derived-type component (``obj.c = None``), a write of
+            # its root as the ALLOCATE of it is.
             for obj in stmt.children[0].children:
                 if isinstance(obj, f03.Name):
                     writes.add(str(obj).lower())
+                elif isinstance(obj, f03.Data_Ref):
+                    writes.add(_data_ref_root(obj, reads, scope))
 
         elif isinstance(stmt, f03.Write_Stmt):
             # An *internal* write, whose unit is a character variable, writes
@@ -1284,30 +1570,40 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
             # the bare names instead reported the callee as a read the emitted
             # call does not make, and failed the block over it.
             control, items = stmt.children
-            units = [str(n).lower() for n in walk(control, f03.Name)]
+            # The unit is the unit specifier's name, not the control list's
+            # first: ``write(*, my_fmt) x`` is a log whose FORMAT is my_fmt.
+            specifiers = _io_specifiers(control)
+            position = _unit_position(specifiers)
+            connected = specifiers[position][1] if position >= 0 else None
+            if isinstance(connected, f03.Part_Ref):
+                connected = connected.children[0]
+            unit = str(connected).lower() if isinstance(connected, f03.Name) else None
             # ``associate (c => s); write (c, ...)`` writes ``s``, a CHARACTER
             # variable the associate name is spelled as: the name is the
             # unit, and its selector's length is the one the record fills.
-            construct = associated_by(stmt, units[0]) if units else None
-            selector = associations(construct)[units[0]] if construct is not None else None
-            if units and (
-                units[0] in scope.chars
+            construct = associated_by(stmt, unit) if unit is not None else None
+            selector = associations(construct)[unit] if construct is not None and unit else None
+            if unit is not None and (
+                _is_character(unit, scope)
                 or (selector is not None and _designator_base(selector) in scope.chars)
             ):
-                writes.add(units[0])
-                unit = walk(control, f03.Name)[0] if selector is None else selector
-                reads.update(fitted_length_reads(unit, None, scope.semantics))
-                specifiers = _io_specifiers(control)
+                writes.add(unit)
+                filled = connected if selector is None else selector
+                reads.update(fitted_length_reads(filled, None, scope.semantics))
                 for at, (keyword, value) in enumerate(specifiers):
                     if at == _unit_position(specifiers):
-                        continue  # the internal unit itself: written, not read
+                        # the internal unit itself: written, not read -- but an
+                        # element's subscripts (``printout(ilevel)``) are read
+                        if isinstance(value, f03.Part_Ref) and len(value.children) > 1:
+                            reads.update(expr_reads(value.children[1], scope))
+                        continue
                     if keyword in IO_OUTPUT_SPECS:
                         io_output(value)  # IOSTAT= puts an answer somewhere
                     else:
                         reads.update(expr_reads(value, scope))
                 if items is not None:
                     reads.update(expr_reads(items, scope))
-            elif units and units[0] in scope.file_units:
+            elif unit is not None and unit in scope.file_units:
                 io_specifier_rwset(control)
                 if items is not None:
                     reads.update(expr_reads(items, scope))
@@ -1323,10 +1619,25 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
             for item in items.children if hasattr(items, "children") else [items]:
                 if item is None:
                     continue
+                element = _read_implied_element(item)
+                if element is not None:
+                    # ``(a(e(i)), i = lo, hi, st)``, the one implied-do shape
+                    # the emitter translates: the element and the do-variable
+                    # are written, the bounds and the subscripts read -- the
+                    # do-variable among them, stepped through the stores.
+                    _obj, loop = item.children
+                    variable, *bounds = loop.children
+                    write_target(element)
+                    writes.add(str(variable).lower())
+                    reads.add(str(variable).lower())
+                    for bound in bounds:
+                        if bound is not None:
+                            reads.update(expr_reads(bound, scope))
+                    continue
                 if not isinstance(item, (f03.Name, f03.Part_Ref, f03.Data_Ref)):
-                    # An implied-do, which the emitter refuses: every name in
-                    # it may be written, and under-reporting a write is the
-                    # one direction this analysis is not allowed to err in.
+                    # An implied-do the emitter refuses: every name in it
+                    # may be written, and under-reporting a write is the one
+                    # direction this analysis is not allowed to err in.
                     writes.update(str(n).lower() for n in walk(item, f03.Name))
                     continue
                 write_target(item)
@@ -1365,15 +1676,30 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
                 reads.update(expr_reads(stmt, scope))
 
         elif isinstance(stmt, f03.Pointer_Assignment_Stmt):
+            # A pointer component re-pointed (``model%general%mask => x``)
+            # writes the object that holds it, as the translation's
+            # ``model.general.mask = x`` does; a bare pointer writes itself.
             target, _, rhs = stmt.children
-            if isinstance(target, f03.Name):
-                writes.add(str(target).lower())
+            if isinstance(target, f03.Data_Pointer_Object):
+                # ``obj%p => x`` writes ``obj``, as ``obj%p = x`` does: fparser
+                # spells a component target as ``(scope, '%', name)``, and
+                # the scope is the assignment target proper.
+                write_target(target.children[0])
+            else:
+                write_target(target)
             if not str(rhs).strip().lower().startswith("null("):
                 reads.update(expr_reads(rhs, scope))
 
         elif isinstance(stmt, f03.Nullify_Stmt):
-            for obj in walk(stmt.children[1], f03.Name):
-                writes.add(str(obj).lower())
+            # ``nullify(this%next, other)``: each object is an assignment
+            # target, its root written and its subscripts read (the
+            # translation says ``this.next = None``). Taking every name
+            # under the list counted the component (and a subscript) as a
+            # write of its own. A single object comes unwrapped.
+            objects = stmt.children[1]
+            items = objects.children if isinstance(objects, f03.Pointer_Object_List) else [objects]
+            for obj in items:
+                write_target(obj)
 
         elif isinstance(stmt, (f03.Block_Nonlabel_Do_Construct, f03.Block_Label_Do_Construct)):
             do_stmt = walk(stmt, (f03.Nonlabel_Do_Stmt, f03.Label_Do_Stmt))[0]
@@ -1415,11 +1741,15 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
             # as that variable instead (``written_through``): no binding, a
             # read of the name is a read of the selector and a store to it
             # a store to the selector.
+            # A name the construct never uses is not bound (``names_used``).
             through = written_through(stmt, scope.semantics)
+            used = names_used(stmt)
             for child in stmt.children:
                 if isinstance(child, f03.Associate_Stmt):
                     for association in walk(child, f03.Association):
                         alias, _, selector = association.children
+                        if str(alias).lower() not in used:
+                            continue
                         if str(alias).lower() in through:
                             continue
                         writes.add(str(alias).lower())
@@ -1427,6 +1757,9 @@ def rwset(node: Any, scope: Scope) -> tuple[set[str], set[str]]:
                         dims = _selector_dims(selector, scope)
                         if dims:
                             scope.alias_dims[str(alias).lower()] = dims
+                        if scope.semantics is not None:
+                            # Typed like its selector, as the renderer types it.
+                            scope.semantics.aliases[str(alias).lower()] = selector
                 elif through and not isinstance(child, f03.End_Associate_Stmt):
                     inner_reads, inner_writes = rwset(child, scope)
                     for alias, selector in through.items():
@@ -1485,6 +1818,57 @@ def _data_rwset(statement: Any, scope: Scope) -> tuple[set[str], set[str]]:
     return reads - writes, writes
 
 
+def _pointer_target_dims(sub: Any, scope: Scope) -> None:
+    """A local pointer subscripts like the arrays it is associated with.
+
+    ``p => t`` without a bounds spec gives ``p`` the lower bounds of a whole
+    array ``t`` (one for a section), and the translation shifts ``p(i)`` by
+    them (``Statements._pointer_target_bounds``): MFC's ``s_cb => x_cb``
+    reads ``buff_size`` through ``x_cb``'s ``-1 - buff_size``. Targets that
+    agree give the pointer their dims here as well; any other case the
+    translation either reads from one or refuses, and so reads nothing more.
+    """
+    semantics = scope.semantics
+    if semantics is None:
+        return
+    local = {
+        str(entry.get("name", "")).lower() for entry in semantics.subprogram.get("locals") or ()
+    }
+    found: dict[str, list[list[str] | None]] = {}
+    for statement in walk(sub, f03.Pointer_Assignment_Stmt):
+        target, bounds, value = statement.children
+        if bounds is not None or not isinstance(target, f03.Name):
+            continue
+        name = str(target).lower()
+        own = (semantics.declaration(name) or {}).get("dims") or []
+        if name not in local or not isinstance(own, list) or not own:
+            continue
+        if (
+            isinstance(value, (f03.Intrinsic_Function_Reference, f03.Part_Ref))
+            and str(value.children[0]).upper() == "NULL"
+        ):
+            continue
+        lowers: list[str] | None = None
+        if isinstance(value, f03.Name):
+            key = str(value).lower()
+            dims = scope.allocated_dims.get(key) or (semantics.declaration(key) or {}).get("dims")
+            if isinstance(dims, list) and len(dims) == len(own):
+                lowers = [str(d.get("lb", "1")) for d in dims]
+        elif isinstance(value, f03.Part_Ref) and walk(value, f03.Subscript_Triplet):
+            lowers = ["1"] * len(own)
+        elif isinstance(value, f03.Data_Ref):
+            dims = _selector_dims(value, scope)
+            if isinstance(dims, list) and len(dims) == len(own):
+                lowers = [str(d.get("lb", "1")) for d in dims]
+        found.setdefault(name, []).append(lowers)
+    for name, targets in found.items():
+        known = [lowers for lowers in targets if lowers is not None]
+        if not any(set(lowers) - {"1"} for lowers in known):
+            continue
+        if len(known) == len(targets) and all(lowers == known[0] for lowers in known):
+            scope.alias_dims[name] = [{"lb": low} for low in known[0]]
+
+
 def block_rwsets(sub: Any, scope: Scope) -> list[dict[str, Any]]:
     """``[{id, reads, writes}, ...]`` for every block of one subprogram.
 
@@ -1496,6 +1880,7 @@ def block_rwsets(sub: Any, scope: Scope) -> list[dict[str, Any]]:
     a hoisted literal.
     """
     out = []
+    _pointer_target_dims(sub, scope)
     specification = next((c for c in sub.children if isinstance(c, f03.Specification_Part)), None)
     if specification is not None:
         for at, statement in enumerate(walk(specification, f03.Data_Stmt), start=1):

@@ -453,7 +453,7 @@ def test_a_shift_stays_in_the_operands_width(tmp_path: Path) -> None:
     went unbounded. So did a Python int ``i`` a caller passed."""
     module, text, deferred = translate(tmp_path, BITS)
     assert not deferred
-    assert "_f_ishft(1, I_31, 32)" in text
+    assert "_f_ishft(1, I_31, bits=32)" in text
     assert module.bits(1, 1) == (-(2**31), -(2**31), 2**40, -(2**31) + 1, -(2**30) - 1)
 
 

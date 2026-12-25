@@ -17,6 +17,13 @@ What a stand-in carries:
   in both spellings;
 * a ``_Record`` for every module variable of derived type, for whoever
   drives the translation to fill;
+* every other module variable at its declared shape -- **storage**
+  (``recast.fortran.state``): a zero buffer, or the values a module-level
+  DATA statement put there, with an EQUIVALENCE set one buffer viewed by
+  each of its names. A module without subprograms is nothing but this, and
+  a kernel that reads it reads what an init routine of another module
+  wrote: the differential gate mirrors the reference's values into these
+  buffers before it draws (``recast.oracle.mirror``);
 * for a framework module, whatever the caller's ``framework`` table says a
   standalone run answers -- ``endrun`` raises, the kinds are NumPy dtypes.
   That table is the one piece of knowledge here, and it is the caller's;
@@ -67,6 +74,47 @@ def _derived_state(path: Path, kinds: dict[str, str]) -> list[str]:
         for entry in record.get("module_state", ())
         if "TYPE(" in str(entry.get("dtype", "")).upper()
     ]
+
+
+USE_LINE = re.compile(
+    r"^\s*use\b\s*(?:,\s*(?:non_)?intrinsic\s*)?(?:::)?\s*(?P<module>\w+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _used_files(path: Path, root: Path, known: list[Path]) -> list[Path]:
+    """The files of the modules ``path`` use-imports, transitively, that the
+    search path ``known`` lacks. A module's PARAMETER may be initialized
+    from a name another module exports (WW3's w3gdatmd:
+    ``ICLOSE_TRPL = ICLO_TRPL``, ``USE W3GSRUMD``); that module is a
+    translated one, not a stub or a constants module, so it was not on the
+    resolver's path and the stand-in left the PARAMETER out. A file whose
+    initializers do not parse is left off: it would only take the rest of
+    the module's constants with it."""
+    from recast.fortran.tree import module_sources, source_text
+    from recast.fortran.use import harvest
+
+    seen = {p.resolve() for p in known}
+    out: list[Path] = []
+    queue = [path]
+    visited: set[str] = set()
+    while queue:
+        current = queue.pop(0)
+        wanted = {
+            m.group("module").lower() for m in USE_LINE.finditer(source_text(current))
+        } - visited
+        visited |= wanted
+        for found in module_sources(root, frozenset(wanted)):
+            if found.resolve() in seen:
+                continue
+            seen.add(found.resolve())
+            try:
+                harvest(found)
+            except Exception:  # noqa: S112 -- an unparsable module is not this stand-in's failure
+                continue
+            out.append(found)
+            queue.append(found)
+    return out
 
 
 def _module_file(module: str, root: Path) -> Path | None:
@@ -171,6 +219,12 @@ def stand_ins(
         if path is not None:
             entry["source"] = path.name
             deps = [path, *[s for s in search if s != path]]
+            # The modules it use-imports come first: the resolver's later
+            # files win a name both declare, so they only fill what the
+            # module and the stub/constants modules leave unresolved.
+            # Nearer modules later, so a module's own USE beats one it reaches
+            # through another.
+            deps = [*reversed(_used_files(path, root, deps)), *deps]
             resolved, skipped = _resolved_entities(path, deps, kinds)
             entry["resolved"] = [e["name"] for e in resolved]
             entry["skipped"] = skipped
@@ -188,6 +242,12 @@ def stand_ins(
                 pieces.extend(f"{name} = _Record()" for name in state)
                 pieces.append("")
                 entry["state"] = state
+            storage_lines, carried, not_carried = _storage(path, root, module, kinds)
+            if storage_lines:
+                pieces.extend(storage_lines)
+                pieces.append("")
+                entry["storage"] = carried
+            entry["skipped"] = [*entry["skipped"], *not_carried]
         answered = [
             e
             for e in recorded.get(module, [])
@@ -203,6 +263,90 @@ def stand_ins(
         files[Path(filename)] = ("\n".join(pieces) + "\n").encode()
         report[module] = entry
     return files, report
+
+
+STORAGE_DTYPES = {
+    "float64": "np.float64",
+    "float32": "np.float32",
+    "int32": "np.int32",
+    "int64": "np.int64",
+    "bool": "np.bool_",
+}
+
+
+def _storage(
+    path: Path, root: Path, module: str, kinds: dict[str, str]
+) -> tuple[list[str], list[str], list[str]]:
+    """The module's variables at their declared shapes (``recast.fortran.state``).
+
+    A module without subprograms is storage: a kernel that ``use``s it reads
+    tables an init routine of another module filled. Every variable whose
+    shape folds is a buffer here -- zero, or what a module-level DATA
+    statement put in it -- and an EQUIVALENCE set is one buffer with each
+    name a view at its offset, so a write through ``ka`` is read through
+    ``absa`` as it is in Fortran. The differential gate mirrors the
+    reference's values into these buffers before it draws. Returns
+    ``(lines, carried names, skipped "name (reason)" entries)``.
+    """
+    from recast.fortran.state import module_storage
+
+    try:
+        storage = module_storage(path, root, module=module, kind_assumptions=kinds)
+    except Exception as error:  # an unparsable sibling is not this stand-in's failure
+        return [], [], [f"<storage> ({type(error).__name__}: {error})"[:200]]
+    lines: list[str] = []
+    if storage.variables:
+        lines += [
+            "# Module storage: every variable at its declared shape, zero (or its",
+            "# DATA values) until the gate mirrors the reference's initialised",
+            "# values into it; an EQUIVALENCE set is one buffer viewed by each name.",
+        ]
+    for buffer, length in sorted(storage.buffers.items()):
+        dtype = next(v.dtype for v in storage.variables if v.buffer == buffer)
+        lines.append(f"{buffer} = np.zeros(({length},), dtype={STORAGE_DTYPES[dtype]})")
+    for var in storage.variables:
+        name = var.name
+        if var.dtype == "str":
+            if var.shape:
+                lines.append(f"{name} = np.full({var.shape!r}, '', dtype=object)")
+            else:
+                lines.append(f"{name} = ''")
+            continue
+        dtype = STORAGE_DTYPES[var.dtype]
+        if var.buffer is not None:
+            view = f"{var.buffer}[{var.offset}:{var.offset + var.size}]"
+            lines.append(f"{name} = {view}.reshape({var.shape!r}, order='F')")
+            if var.values is not None:
+                lines.append(
+                    f"{name}[...] = np.array({list(var.values)!r}, dtype={dtype})"
+                    f".reshape({var.shape!r}, order='F')"
+                )
+            continue
+        if not var.shape:
+            value = var.values[0] if var.values else 0
+            lines.append(f"{name} = {dtype}({value!r})")
+        elif var.values is None:
+            lines.append(f"{name} = np.zeros({var.shape!r}, dtype={dtype})")
+        else:
+            lines.append(
+                f"{name} = np.array({list(var.values)!r}, dtype={dtype})"
+                f".reshape({var.shape!r}, order='F')"
+            )
+    # An allocatable array has no storage until the run allocates it: held
+    # unallocated (``None``, as a translated module holds its own), so a
+    # recording of the run's allocation binds to it (RAMSES ``hydro_commons``'
+    # ``uold``); a draw that reads it without one fails on the ``None``.
+    held = sorted(name for name, dtype in storage.allocatables.items() if dtype in STORAGE_DTYPES)
+    lines += [
+        f"{name} = None  # allocatable, unallocated until a recording binds it" for name in held
+    ]
+    carried = [v.name for v in storage.variables] + held
+    skipped = [
+        f"{name} (storage: {why})"
+        for name, why in sorted(storage.skipped.items())
+        if name not in held
+    ]
+    return lines, carried, skipped
 
 
 def _framework_defines(text: str, name: str) -> bool:
@@ -248,7 +392,7 @@ def _unknown_name_guard(module: str) -> list[str]:
         "def __getattr__(name):",
         "    raise AttributeError(",
         f"        f'{module}.{{name}}: not carried by this stand-in -- a stub module answers '",
-        "        'only its resolved constants, the framework table, and the recorded '",
-        "        'argument-less functions of the plan (RecastEngine #96)'",
+        "        'only its resolved constants, its storage at declared shape, the framework '",
+        "        'table, and the recorded argument-less functions of the plan (RecastEngine #96)'",
         "    )",
     ]
