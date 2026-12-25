@@ -48,7 +48,7 @@ RULES: list[tuple[str, re.Pattern[str], str]] = [
     # sentence meant anyway -- nothing in this repository is specific to that
     # one checkout, which is why the differentials take a path rather than
     # knowing one. ``NOTICE`` is the deliberate exception and carries the
-    # marker: an Apache-2.0 attribution names where the work came from, and a
+    # marker: an attribution record names where the work came from, and a
     # dead link is a smaller cost than an incomplete record of whose work it
     # is.
     (
@@ -77,7 +77,7 @@ SELF = Path(__file__).resolve()
 EXEMPT = {"NOTICE", "replacements.txt"}
 """Files a rule does not reach, by name and for a stated reason.
 
-``NOTICE`` is an Apache-2.0 attribution record. Naming where a relayed body of
+``NOTICE`` is an attribution record. Naming where a relayed body of
 work came from is the whole function of the file, and a link an outside reader
 cannot follow is a smaller cost than a record that does not say whose work it
 is. Exempted by path rather than by an inline marker: a comment syntax

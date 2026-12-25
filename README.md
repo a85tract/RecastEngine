@@ -70,4 +70,6 @@ mean: [`docs/cli.md`](docs/cli.md).
 
 ## License
 
-Apache License 2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+University of Colorado software research license: source available, for
+noncommercial research and personal use only — see [`LICENSE`](LICENSE) and
+[`NOTICE`](NOTICE).

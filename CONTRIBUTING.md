@@ -187,7 +187,7 @@ kept as low as a CLA can be: one row in a file, once, and the same
 contributors were the people in one research group, which is the cheapest
 moment it will ever have.
 
-Contributions are published under Apache-2.0, as stated in `LICENSE`; what
+Contributions are published under the terms in `LICENSE`; what
 the agreement adds is that they may also be offered under other terms.
 
 The agreement is required from its adoption forward. The commits before it are
