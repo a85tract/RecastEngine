@@ -44,6 +44,9 @@ python tools/corpus.py run minpack    # one case
 python tools/corpus.py report         # the table, from the recorded baseline
 ```
 
+Record it under the Python `.python-version` names: the translation compiles
+what it emits, and how deep blocks may nest differs between interpreters.
+
 Each case is staged under `output/<case>/staged/` and walked by the
 `translate` recipe with every module unit selected. One directory holds
 everything a case produces:

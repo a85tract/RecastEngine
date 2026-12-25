@@ -3,7 +3,7 @@
   "schema": 1,
   "units": [
     {
-      "candidate": "19a8ff1ccd7e917d38f356fd09e503add0a23126fcc9758d7a0577ad0db98f62",
+      "candidate": "ab961cf974ada7f2b4ebc1bd6e02f824eb213dffb8b1714e6aadfaf144d5c5fd",
       "deferred": 0,
       "oracle": "f2py-golden",
       "stopped_by": null,

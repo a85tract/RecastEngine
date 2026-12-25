@@ -3558,7 +3558,7 @@ def _f4_fn(name: str, *args: Any, at: Any = None, vector: Any = None) -> Any:
         k, trips = int(at[0]), int(at[1])
         if k < trips - trips % lanes:
             packed = [np.full(lanes, v, dtype=np.float32) for v in values]
-            y = np.empty(lanes, dtype=np.float32)
+            y: Any = np.empty(lanes, dtype=np.float32)
             getattr(_f4_shim(), f"rs_{name}_v")(
                 ctypes.c_int(lanes),
                 ctypes.c_void_p(packed[0].ctypes.data),
